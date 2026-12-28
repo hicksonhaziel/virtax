@@ -16,7 +16,7 @@ use virtax_machine::{Bytes, VolumeName};
 use virtax_storage::storage_server::StorageServer;
 use virtax_vmm::fitting::{self, Fittings};
 use virtax_vmm::storage::Storage;
-use virtax_vmm::vm::{Backing, Vm, serial, vcpu::Paused};
+use virtax_vmm::vm::{Backing, Vm, rewind::Fault, serial, vcpu::Paused};
 
 const RAM: u64 = 256 << 20;
 const PAGE: u64 = 4096;
@@ -166,11 +166,23 @@ async fn memory_only(vm: &Vm, lab: &Lab, console: &mut Console) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, KVM, the host module, the counter root and the release kernel"]
 async fn the_counter_dirties_its_memory_and_release_restores_it() {
-    let directory = tempfile::tempdir().unwrap();
+    boot("memory").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, TSC, KVM, the host module, the counter root and the release kernel"]
+async fn the_same_process_returns_to_its_mark() {
+    let case = std::env::var("VIRTAX_TRY_CASE").unwrap_or_else(|_| String::from("gate"));
+    assert_ne!(case, "memory");
+    boot(&case).await;
+}
+
+async fn boot(case: &str) {
+    let directory = tempfile::tempdir().expect("temporary disk directory");
     let disk = std::path::PathBuf::from(wanted("VIRTAX_TRY_ROOT"));
     let socket = directory.path().join("blocks.sock");
     let vhost = directory.path().join("vhost");
-    std::fs::create_dir(&vhost).unwrap();
+    std::fs::create_dir(&vhost).expect("vhost directory");
     let _daemon = serve_volume(
         &disk,
         &virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
@@ -213,7 +225,7 @@ async fn the_counter_dirties_its_memory_and_release_restores_it() {
         output,
         pending: String::new(),
     };
-    let (vm, _ended) = tokio::task::spawn_blocking(move || {
+    let (mut vm, _ended) = tokio::task::spawn_blocking(move || {
         start(
             &machine(1, RAM, None),
             &fittings,
@@ -224,12 +236,18 @@ async fn the_counter_dirties_its_memory_and_release_restores_it() {
         )
     })
     .await
-    .unwrap();
+    .expect("VM starts");
     assert_eq!(console.line("GUEST uname -r ").await, "6.18.66");
-    memory_only(&vm, &lab, &mut console).await;
-    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    if case == "memory" {
+        memory_only(&vm, &lab, &mut console).await;
+    } else {
+        rewind(&mut vm, &lab, &mut console, case).await;
+    }
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("VM drops");
     stop.cancel();
-    serving.await.unwrap().unwrap();
+    serving.await.expect("service task").expect("serve storage");
 }
 
 #[test]
@@ -259,4 +277,106 @@ fn release_walks_one_gib_even_when_few_pages_are_held() {
             println!("release run={run} size={size} pages={count} ns={ns}");
         }
     }
+}
+
+async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
+    let (fault, rounds) = match case {
+        "gate" => (Fault::None, 100),
+        "smoke" => (Fault::None, 3),
+        "page" => (Fault::Page, 1),
+        "release-error" => (Fault::Release, 1),
+        "still" => (Fault::Still, 1),
+        "offset" => (Fault::Offset, 2),
+        "register" => (Fault::Register, 1),
+        "wall" => (Fault::WallClock, 1),
+        "tlb" => (Fault::Translations, 3),
+        _ => panic!("unknown case {case}"),
+    };
+    let (pid, count, sum, at) = console.count().await;
+    let mark = vm.mark().expect("the guest is marked");
+    assert!(vm.resize_processors(1).is_err());
+    assert!(vm.resize_memory(RAM).is_err());
+    assert!(vm.mark().is_err());
+    println!(
+        "MARK pid={pid} count={count} checksum={sum:016x} clock_ns={at} hash={}",
+        mark.digest
+    );
+    // No work between the mark and this rewind, or between the next pair.
+    if fault == Fault::None {
+        for n in 1..=2 {
+            let report = vm.rewind(&mark).expect("immediate rewind");
+            println!(
+                "IMMEDIATE {n} released={} hash={}",
+                report.released, report.digest
+            );
+        }
+    }
+    for n in 1..=rounds {
+        assert_eq!(vm.type_in(b"w"), 1);
+        let dirty = console.count().await;
+        assert_eq!((dirty.0, dirty.1), (pid, count + 1));
+        assert_ne!(dirty.2, sum);
+        let started = Instant::now();
+        let result = if fault == Fault::None {
+            vm.rewind(&mark)
+        } else {
+            vm.rewind_with(&mark, fault)
+        };
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                let paused = *vm.paused().borrow();
+                println!("REFUSED case={case} run={n} paused={paused} error={error:#}");
+                assert!(paused);
+                assert!(vm.is_parked());
+                if fault == Fault::Release {
+                    assert!(error.to_string().contains("cannot release guest memory"));
+                    assert_eq!(
+                        error
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(std::io::Error::raw_os_error),
+                        Some(libc::EINVAL)
+                    );
+                    assert_ne!(lab.hash(), mark.digest);
+                    assert!(vm.resume().is_err());
+                    assert!(vm.is_parked());
+                    assert!(vm.rewind(&mark).is_err());
+                    assert!(vm.is_parked());
+                    println!("PARKED release failed and the guest has not resumed");
+                    return;
+                }
+                panic!("rewind {n}: {error:#}");
+            }
+        };
+        assert!(report.released >= (64 << 20) / PAGE);
+        assert_eq!(report.digest, mark.digest);
+        assert_eq!(vm.type_in(b"r"), 1);
+        let restored = console.count().await;
+        assert_eq!((restored.0, restored.1, restored.2), (pid, count, sum));
+        assert!(restored.3 >= at);
+        println!(
+            "VERIFIED run={n} pid={pid} count={count} checksum={sum:016x} hash={} released={} checked_us={} steps_us={:?}",
+            report.digest,
+            report.released,
+            started.elapsed().as_micros(),
+            report.steps
+        );
+        if matches!(n, 1 | 2 | 3 | 100) {
+            let host = Instant::now();
+            assert_eq!(vm.type_in(b"s"), 1);
+            let ns: u64 = console
+                .line("SLEEP ")
+                .await
+                .parse()
+                .expect("guest sleep in ns");
+            let elapsed = host.elapsed();
+            let later = console.count().await;
+            println!("CLOCK run={n} sleep_ns={ns} host_ns={}", elapsed.as_nanos());
+            assert_eq!(ns / 1_000_000_000, 1);
+            assert_eq!(elapsed.as_secs(), 1);
+            assert!(later.3 >= restored.3 + ns);
+            assert_eq!((later.0, later.1, later.2), (pid, count, sum));
+        }
+    }
+    assert_ne!(fault, Fault::Release, "release error went unnoticed");
 }

@@ -6,6 +6,8 @@ pub mod interrupts;
 pub mod memory;
 pub mod pci;
 pub mod processors;
+#[cfg(all(target_arch = "x86_64", feature = "testing"))]
+pub mod rewind;
 pub mod serial;
 pub mod vcpu;
 pub mod virtio;
@@ -139,6 +141,8 @@ pub enum Unresizable {
 }
 
 pub struct Vm {
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    module: Option<rewind::Module>,
     processors: Processors,
     root: Arc<Mutex<pci::Root>>,
     serial: Arc<Mutex<serial::Port>>,
@@ -1017,6 +1021,8 @@ impl How {
 /// A machine built with all but its state: its memory mapped, its devices
 /// made and its processors created, none of them running.
 struct Built {
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    module: Option<rewind::Module>,
     shape: Shape,
     machine: Machine,
     fittings: Fittings,
@@ -1320,6 +1326,8 @@ impl Built {
             vcpus,
             irqchip,
             room,
+            #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+            module: rewind::Module::of(backing, &giver),
             giver,
             steps,
             presence_written: !defer,
@@ -1398,6 +1406,8 @@ impl Built {
         let running = Arc::new(Running::new(wanted != Wanted::Pause));
         let mut replugs = Vec::new();
         let Built {
+            #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+            module,
             shape,
             machine,
             fittings,
@@ -1527,6 +1537,8 @@ impl Built {
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
+            #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+            module,
             paused_us: std::sync::atomic::AtomicU64::new(0),
             still: Mutex::new(still),
             paused,
@@ -1747,6 +1759,8 @@ impl Vm {
     }
 
     pub fn resize_processors(&self, cpus: u8) -> std::io::Result<()> {
+        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        self.unmarked()?;
         let present = self.processors.present();
         let mut count = present.iter().filter(|present| **present).count();
         let wanted = usize::from(cpus);
@@ -1780,6 +1794,8 @@ impl Vm {
     }
 
     pub fn resize_memory(&self, memory: u64) -> Result<(), Unresizable> {
+        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        self.unmarked()?;
         let plugged = self.memory.as_ref().ok_or(Unresizable::NoRoom)?;
         plugged.request((memory.saturating_sub(self.size) / BLOCK * BLOCK).min(plugged.size()));
         self.memory_config_changed();
@@ -1809,6 +1825,8 @@ impl Vm {
         file: Option<&HostFile>,
         storage: &Storage,
     ) -> anyhow::Result<()> {
+        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        self.unmarked()?;
         let (label, device) = self.maker.block(block, file, storage, None)?;
         let slot = self.maker.add(label, device)?;
         self.hotplug.plugged(slot)?;
@@ -1816,6 +1834,8 @@ impl Vm {
     }
 
     pub fn plug_net(&self, net: &Net, tap: &Tap) -> anyhow::Result<()> {
+        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        self.unmarked()?;
         let (label, device) = self.maker.net(net, tap)?;
         let slot = self.maker.add(label, device)?;
         self.hotplug.plugged(slot)?;
@@ -1836,6 +1856,8 @@ impl Vm {
     }
 
     pub fn unplug(&self, kind: saved::Kind, name: &str) -> Result<Ejected, Unplugging> {
+        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        self.unmarked()?;
         let slot = lock(&self.maker.root)
             .slot_of(kind, name)
             .ok_or_else(|| Unplugging::Missing(name.to_owned()))?;
@@ -1880,17 +1902,9 @@ impl Vm {
     /// link went down meanwhile is joined again; the names of those that
     /// cannot be had back, and the machine stays paused.
     pub fn resume(&self) -> Result<(), Vec<String>> {
-        self.maker.joins.let_go();
-        let lost = {
-            let mut root = lock(&self.root);
-            root.thaw();
-            root.repair_lost();
-            root.lost()
-        };
-        if !lost.is_empty() {
-            self.maker.joins.hold();
-            return Err(lost);
-        }
+        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        self.unmarked().map_err(|error| vec![error.to_string()])?;
+        self.thaw()?;
         if self.kernel
             && let Err(error) = self.tell_resumed()
         {
@@ -1903,10 +1917,29 @@ impl Vm {
                 "the machine's clocks are not set back at its resume: it counts the pause: {error:#}"
             );
         }
+        self.run();
+        Ok(())
+    }
+
+    fn thaw(&self) -> Result<(), Vec<String>> {
+        self.maker.joins.let_go();
+        let lost = {
+            let mut root = lock(&self.root);
+            root.thaw();
+            root.repair_lost();
+            root.lost()
+        };
+        if !lost.is_empty() {
+            self.maker.joins.hold();
+            return Err(lost);
+        }
+        Ok(())
+    }
+
+    fn run(&self) {
         self.paused.send_replace(false);
         self.processors.resume();
         self.running.set(true);
-        Ok(())
     }
 
     /// Runs `with` on the machine and each of its processors, held: only

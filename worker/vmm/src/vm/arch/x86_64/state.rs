@@ -11,6 +11,10 @@ use super::cpu;
 use super::shown::Shown;
 use crate::proto::saved;
 
+#[cfg(feature = "testing")]
+#[path = "rewind.rs"]
+pub(crate) mod rewind;
+
 const CHUNK: usize = 128;
 const TSC: u32 = 0x10;
 const TSC_DEADLINE: u32 = 0x6e0;
@@ -290,6 +294,10 @@ pub fn restore_processor(
     vcpu.set_cpuid2(&cpuid)
         .context("this host does not take the machine's CPUID")?;
     count_as(vcpu, saved)?;
+    restore_registers(vcpu, saved)
+}
+
+fn restore_registers(vcpu: &VcpuFd, saved: &saved::Processor) -> anyhow::Result<()> {
     vcpu.set_regs(&read(&saved.regs, "registers")?)
         .context("this host does not take the machine's registers")?;
     vcpu.set_sregs(&read(&saved.sregs, "special registers")?)

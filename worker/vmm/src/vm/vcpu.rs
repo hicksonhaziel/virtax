@@ -338,6 +338,12 @@ impl Processors {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    pub(super) fn parked(&self) -> bool {
+        let state = lock(&self.gate.state);
+        state.wanted == Wanted::Pause && state.parked == self.running.len()
+    }
+
     pub fn resume(&self) {
         self.gate.set(Wanted::Run);
     }
