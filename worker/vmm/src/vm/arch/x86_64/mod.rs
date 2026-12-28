@@ -18,6 +18,8 @@ use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 use tokio::sync::mpsc::UnboundedSender;
 use vm_memory::GuestMemoryMmap;
 
+#[cfg(feature = "rewind")]
+pub use layout::{BELL, NOTEBOOK, NOTEBOOK_SIZE};
 pub use layout::{COMEBACK, GENERATION, Stretch, ram};
 pub use legacy::{AcpiTimer as Timer, Clock};
 pub use shown::{NotShown, Shown};

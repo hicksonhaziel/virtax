@@ -45,6 +45,8 @@ struct GateState {
 }
 
 pub struct Gate {
+    #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+    pub(super) events: std::sync::OnceLock<super::notebook::Sender>,
     state: Mutex<GateState>,
     changed: Condvar,
 }
@@ -52,6 +54,8 @@ pub struct Gate {
 impl Gate {
     pub fn new(wanted: Wanted, present: Vec<bool>) -> Self {
         Self {
+            #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+            events: std::sync::OnceLock::new(),
             state: Mutex::new(GateState {
                 #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
                 jobs: (0..present.len()).map(|_| None).collect(),
@@ -81,7 +85,12 @@ impl Gate {
         {
             return false;
         }
-        state.fallen.get_or_insert_with(|| (ending.clone(), source));
+        if state.fallen.is_none() {
+            state.fallen = Some((ending.clone(), source));
+            if let Some(events) = self.events.get() {
+                super::notebook::signal(events, b'F');
+            }
+        }
         state.wanted = Wanted::Pause;
         // Waking the condition variable alone misses a sibling in KVM_RUN.
         for &thread in &state.threads {

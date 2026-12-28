@@ -197,13 +197,21 @@ impl Vm {
     }
 
     pub fn mark_with(&mut self, fault: Fault) -> anyhow::Result<Mark> {
+        self.mark_before(fault, || Ok(()))
+    }
+
+    pub fn mark_before(
+        &mut self,
+        fault: Fault,
+        publish: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Mark> {
         self.unmarked()?;
         self.lab_memory()?;
         let control = Control::open()?;
         ensure!(!self.is_parked(), "cannot mark a paused machine");
         self.module.as_mut().context("no memory")?.active = true;
         let mut ordered = false;
-        let result = self.capture(control, fault, &mut ordered);
+        let result = self.capture(control, fault, &mut ordered, publish);
         // An order can have reached storage even if its answer was lost.
         // Never resume a writable machine with an ambiguous disk boundary.
         if result.is_err() && !ordered {
@@ -222,6 +230,7 @@ impl Vm {
         control: Control,
         fault: Fault,
         ordered: &mut bool,
+        publish: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<Mark> {
         self.parked()?;
         let (state, _) = self.save_timed()?;
@@ -277,6 +286,7 @@ impl Vm {
         if let Some(disk) = &disk {
             disk.mark(ordered)?;
         }
+        publish()?;
         // Exclude capture, hashing and freeze from the first run too.
         // Leave the pause clock available for rollback until thaw succeeds.
         {
@@ -414,6 +424,7 @@ impl Vm {
             mark,
             fault,
             full,
+            |_| Ok(()),
             #[cfg(feature = "testing")]
             None,
         )
@@ -426,7 +437,25 @@ impl Vm {
         full: bool,
         trial: &mut Trial,
     ) -> anyhow::Result<Report> {
-        self.restore_mark(mark, Fault::None, full, Some(trial))
+        self.restore_mark(mark, Fault::None, full, |_| Ok(()), Some(trial))
+    }
+
+    /// The host can consume the previous record and publish its successor
+    /// here, after validation but while all processors are still stopped.
+    pub fn rewind_before(
+        &mut self,
+        mark: &Mark,
+        full: bool,
+        publish: impl FnOnce(bool) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Report> {
+        self.restore_mark(
+            mark,
+            Fault::None,
+            full,
+            publish,
+            #[cfg(feature = "testing")]
+            None,
+        )
     }
 
     fn restore_mark(
@@ -434,6 +463,7 @@ impl Vm {
         mark: &Mark,
         fault: Fault,
         full: bool,
+        publish: impl FnOnce(bool) -> anyhow::Result<()>,
         #[cfg(feature = "testing")] mut trial: Option<&mut Trial>,
     ) -> anyhow::Result<Report> {
         ensure!(
@@ -452,7 +482,7 @@ impl Vm {
         };
         let module = self.lab_memory()?;
         self.parked()?;
-        self.processors.fallen(true);
+        let fell = self.processors.fallen(true).is_some();
         step("pause");
         lock(&self.root).quiesce()?;
         step("quiesce");
@@ -576,6 +606,7 @@ impl Vm {
             prove::ram(self, mark, "processor restore")?;
         }
         step("check");
+        publish(fell)?;
         if fault != Fault::Still {
             *lock(&self.still) = None;
         }

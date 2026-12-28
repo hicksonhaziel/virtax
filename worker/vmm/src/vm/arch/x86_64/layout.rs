@@ -8,6 +8,21 @@ pub const HOTPLUG: u64 = ECAM + ECAM_SIZE;
 pub const HOTPLUG_SIZE: u64 = crate::vm::hotplug::SIZE;
 pub const PROCESSORS: u64 = HOTPLUG + 0x1000;
 pub const PROCESSORS_SIZE: u64 = crate::vm::processors::SIZE;
+#[cfg(feature = "rewind")]
+pub const NOTEBOOK: u64 = 0xe020_0000;
+#[cfg(feature = "rewind")]
+pub const NOTEBOOK_SIZE: u64 = 4 << 20;
+#[cfg(feature = "rewind")]
+pub const BELL: u16 = 0x5100;
+#[cfg(feature = "rewind")]
+const _: () = {
+    assert!(MMIO32 + MMIO32_SIZE <= ECAM);
+    assert!(ECAM + ECAM_SIZE <= HOTPLUG);
+    assert!(HOTPLUG + HOTPLUG_SIZE <= PROCESSORS);
+    assert!(PROCESSORS + PROCESSORS_SIZE <= NOTEBOOK);
+    assert!(NOTEBOOK + NOTEBOOK_SIZE <= IOAPIC);
+    assert!(BELL > PCI_PORTS + 8);
+};
 pub const IOAPIC: u64 = 0xfec0_0000;
 pub const LAPIC: u64 = 0xfee0_0000;
 pub const MMIO64_SIZE: u64 = 64 << 30;

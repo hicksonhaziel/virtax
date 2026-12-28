@@ -4,6 +4,8 @@ pub mod comeback;
 pub mod hotplug;
 pub mod interrupts;
 pub mod memory;
+#[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+pub mod notebook;
 pub mod pci;
 pub mod processors;
 #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
@@ -189,6 +191,8 @@ pub struct Vm {
     /// The threads that plug nets in again: ended and awaited when the
     /// machine goes.
     replugs: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    _notebook: Option<vm_memory::mmap::MmapRegion<()>>,
 }
 
 impl Drop for Vm {
@@ -1544,6 +1548,8 @@ impl Built {
         steps.log(how.said());
         Ok(Vm {
             #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+            _notebook: None,
+            #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
             port,
             #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
             module,
@@ -1653,6 +1659,26 @@ impl Vm {
         Self::start_as(setup, beginning, Wanted::Pause)
     }
 
+    fn prepare_boot(setup: Setup<'_>) -> anyhow::Result<Built> {
+        let shape = Shape::of_machine(setup.machine)?;
+        let mut built = Built::make(setup, shape, false)?;
+        comeback::booted(&built.guest)?;
+        let entry = arch::boot(
+            &built.guest,
+            built.shape.size,
+            built.shape.cpus()?,
+            built.room,
+            &built.fittings.boot,
+            built.machine.id.as_str(),
+            &built.irqchip,
+        )?;
+        for (id, vcpu) in built.vcpus.iter().enumerate() {
+            arch::processor(&built.kvm, vcpu, u8::try_from(id)?, built.room.cpus, entry)?;
+        }
+        built.steps.mark("set");
+        Ok(built)
+    }
+
     fn start_as(
         setup: Setup<'_>,
         beginning: Beginning<'_>,
@@ -1660,22 +1686,7 @@ impl Vm {
     ) -> anyhow::Result<Self> {
         match beginning {
             Beginning::Boot => {
-                let shape = Shape::of_machine(setup.machine)?;
-                let mut built = Built::make(setup, shape, false)?;
-                comeback::booted(&built.guest)?;
-                let entry = arch::boot(
-                    &built.guest,
-                    built.shape.size,
-                    built.shape.cpus()?,
-                    built.room,
-                    &built.fittings.boot,
-                    built.machine.id.as_str(),
-                    &built.irqchip,
-                )?;
-                for (id, vcpu) in built.vcpus.iter().enumerate() {
-                    arch::processor(&built.kvm, vcpu, u8::try_from(id)?, built.room.cpus, entry)?;
-                }
-                built.steps.mark("set");
+                let built = Self::prepare_boot(setup)?;
                 built.finish(wanted, How::Booted)
             }
             Beginning::Carry(state) => {
