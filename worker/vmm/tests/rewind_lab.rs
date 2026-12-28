@@ -3,6 +3,10 @@
 
 #[path = "support/guest.rs"]
 mod guest;
+#[path = "support/reader.rs"]
+mod reader;
+
+use reader::{Reader, Reply};
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -95,38 +99,52 @@ impl Drop for Lab {
 
 struct Console {
     output: serial::Written,
-    pending: String,
-    panic_expected: bool,
-    panics: usize,
+    reader: Reader,
 }
 
 impl Console {
-    async fn line(&mut self, label: &str) -> String {
+    fn collect(&mut self) {
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        // Written::recv takes queued bytes before waiting for a wakeup.
+        while let Poll::Ready(Some(bytes)) =
+            std::pin::pin!(self.output.recv()).as_mut().poll(&mut cx)
+        {
+            self.reader.feed(&bytes);
+        }
+    }
+
+    fn cut(&mut self, run: u32) {
+        self.collect();
+        self.reader.cut(run);
+    }
+
+    fn timeout(&mut self, vm: &Vm, label: &str) -> ! {
+        self.collect();
+        panic!(
+            "waiting for {label:?}, fallen={:?} parked={} last bytes={:?}",
+            vm.fallen(),
+            vm.is_parked(),
+            self.reader.tail()
+        );
+    }
+
+    async fn line(&mut self, vm: &Vm, label: &str) -> String {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                while let Some(index) = self.pending.find('\n') {
-                    let line: String = self.pending.drain(..=index).collect();
-                    let line = line.trim_end();
-                    println!("{line}");
-                    assert!(!line.contains("COUNTER ERROR"));
-                    if line.contains("Kernel panic") {
-                        assert!(self.panic_expected, "unexpected panic");
-                        self.panics += 1;
-                    }
-                    if let Some(answer) = line.strip_prefix(label) {
-                        return answer.to_owned();
-                    }
+                if let Some(answer) = self.reader.take(label) {
+                    return answer;
                 }
                 let bytes = self.output.recv().await.expect("guest console closed");
-                self.pending.push_str(&String::from_utf8_lossy(&bytes));
+                self.reader.feed(&bytes);
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("no {label:?}, pending {:?}", self.pending))
+        .unwrap_or_else(|_| self.timeout(vm, label))
     }
 
-    async fn count(&mut self) -> (u32, u32, u64, u64) {
-        let line = self.line("COUNT ").await;
+    async fn count(&mut self, vm: &Vm) -> (u32, u32, u64, u64) {
+        let line = self.line(vm, "COUNT ").await;
         let words: Vec<_> = line.split_whitespace().collect();
         assert_eq!(words.len(), 4);
         (
@@ -139,7 +157,7 @@ impl Console {
 }
 
 async fn memory_only(vm: &Vm, lab: &Lab, console: &mut Console) {
-    let first = console.count().await;
+    let first = console.count(vm).await;
     assert_eq!(vm.pause(), Paused::Whole);
     vm.save().expect("quiesce before freeze");
     let top = MemoryLayerName::try_from(format!("lab-top-{}", std::process::id()))
@@ -151,7 +169,7 @@ async fn memory_only(vm: &Vm, lab: &Lab, console: &mut Console) {
     let before = lab.hash();
     vm.resume().expect("resume after mark");
     assert_eq!(vm.type_in(b"w"), 1);
-    let next = console.count().await;
+    let next = console.count(vm).await;
     assert_eq!(next.1, first.1 + 1);
     assert_ne!(next.2, first.2);
     assert_eq!(vm.pause(), Paused::Whole);
@@ -266,9 +284,7 @@ async fn boot(case: &str) {
     let (out, output) = serial::output();
     let mut console = Console {
         output,
-        pending: String::new(),
-        panic_expected: false,
-        panics: 0,
+        reader: Reader::default(),
     };
     let (mut vm, mut ended) = tokio::task::spawn_blocking(move || {
         start(
@@ -282,7 +298,7 @@ async fn boot(case: &str) {
     })
     .await
     .expect("VM starts");
-    assert_eq!(console.line("GUEST uname -r ").await, "6.18.66");
+    assert_eq!(console.line(&vm, "GUEST uname -r ").await, "6.18.66");
     if matches!(
         case,
         "power" | "panic" | "triple" | "reboot" | "end" | "fall" | "capture"
@@ -295,6 +311,8 @@ async fn boot(case: &str) {
     } else {
         rewind(&mut vm, &lab, &mut console, case).await;
     }
+    console.collect();
+    console.reader.finish();
     tokio::task::spawn_blocking(move || drop(vm))
         .await
         .expect("VM drops");
@@ -349,7 +367,7 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
         "tlb" => (Fault::Translations, 3),
         _ => panic!("unknown case {case}"),
     };
-    let (pid, count, sum, at) = console.count().await;
+    let (pid, count, sum, at) = console.count(vm).await;
     let mark = vm.mark().expect("the guest is marked");
     assert!(vm.resize_processors(1).is_err());
     assert!(vm.resize_memory(RAM).is_err());
@@ -358,10 +376,12 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
         "MARK pid={pid} count={count} checksum={sum:016x} clock_ns={at} hash={}",
         mark.digest
     );
+    console.reader.mark();
     // No work between the mark and this rewind, or between the next pair.
     if fault == Fault::None && case != "nohash" {
         for n in 1..=2 {
             let report = vm.rewind(&mark).expect("immediate rewind");
+            console.cut(n);
             println!(
                 "IMMEDIATE {n} released={} hash={}",
                 report.released, report.digest
@@ -370,7 +390,7 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
     }
     for n in 1..=rounds {
         assert_eq!(vm.type_in(b"w"), 1);
-        let dirty = console.count().await;
+        let dirty = console.count(vm).await;
         assert_eq!((dirty.0, dirty.1), (pid, count + 1));
         assert_ne!(dirty.2, sum);
         let started = Instant::now();
@@ -409,6 +429,7 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
                 panic!("rewind {n}: {error:#}");
             }
         };
+        console.cut(n);
         assert!(report.released >= (64 << 20) / PAGE);
         if case == "nohash" {
             assert!(report.digest.is_empty());
@@ -416,7 +437,7 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
             assert_eq!(report.digest, mark.digest);
         }
         assert_eq!(vm.type_in(b"r"), 1);
-        let restored = console.count().await;
+        let restored = console.count(vm).await;
         assert_eq!((restored.0, restored.1, restored.2), (pid, count, sum));
         assert!(restored.3 >= at);
         println!(
@@ -430,12 +451,12 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
             let host = Instant::now();
             assert_eq!(vm.type_in(b"s"), 1);
             let ns: u64 = console
-                .line("SLEEP ")
+                .line(vm, "SLEEP ")
                 .await
                 .parse()
                 .expect("guest sleep in ns");
             let elapsed = host.elapsed();
-            let later = console.count().await;
+            let later = console.count(vm).await;
             println!("CLOCK run={n} sleep_ns={ns} host_ns={}", elapsed.as_nanos());
             assert_eq!(ns / 1_000_000_000, 1);
             assert_eq!(elapsed.as_secs(), 1);
@@ -457,11 +478,12 @@ async fn challenge(vm: &Vm, console: &mut Console, nonce: u32) {
     let mut command = [b'q'; 5];
     command[1..].copy_from_slice(&nonce.to_ne_bytes());
     assert_eq!(vm.type_in(&command), command.len());
-    let reply = console.line("BOTH ").await;
-    assert_eq!(
-        reply.split_whitespace().next(),
-        Some(nonce.to_string().as_str())
-    );
+    let reply = console.line(vm, "BOTH ").await;
+    match reader::reply(&reply, nonce) {
+        Reply::Right => {}
+        Reply::Wrong => panic!("wrong nonce, expected {nonce}, got {reply:?}"),
+        Reply::Damaged => panic!("damaged reply for {nonce}: {reply:?}"),
+    }
 }
 
 async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
@@ -469,7 +491,7 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
     let watch = if wide {
         Some(
             console
-                .line("PROGRESS ")
+                .line(vm, "PROGRESS ")
                 .await
                 .parse::<u64>()
                 .expect("progress page"),
@@ -479,7 +501,7 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
     };
     assert!(
         console
-            .line("READY ")
+            .line(vm, "READY ")
             .await
             .starts_with("unix tcp direct timer fork")
     );
@@ -500,8 +522,9 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
     assert_ne!(seed, 0);
     println!("LOAD seed={seed} rounds={rounds} full_every=25");
     assert_eq!(vm.type_in(b"w"), 1);
-    console.line("BUSY ").await;
+    console.line(vm, "BUSY ").await;
     let mut mark = vm.mark().expect("mark under load");
+    console.reader.mark();
     let mut marked_forks = 0;
     let mut crossed = 0;
     if let Some(gpa) = watch {
@@ -522,6 +545,10 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
         tokio::time::sleep(Duration::from_micros(u64::from(delay))).await;
         let full = n == 1 || n % 25 == 0 || n == rounds;
         let started = Instant::now();
+        if let Some(event) = vm.fallen() {
+            console.cut(n);
+            panic!("guest fell before rewind {n}: {event:?}");
+        }
         let report = vm.rewind_checked(&mark, fault, full).unwrap_or_else(|e| {
             assert!(vm.is_parked());
             panic!("REFUSED {case} run={n} parked=true: {e:#}");
@@ -530,6 +557,7 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
             assert_eq!(report.digest, mark.digest);
         }
         let rewind_us = started.elapsed().as_micros();
+        console.cut(n);
         challenge(vm, console, seed).await;
         let answered_us = started.elapsed().as_micros();
         if let Some(progress) = report.progress {
@@ -568,7 +596,7 @@ async fn survival(
     case: &str,
 ) {
     use virtax_vmm::vm::Ending;
-    console.line("READY ").await;
+    console.line(vm, "READY ").await;
     if case == "capture" {
         let Err(error) = vm.mark_with(Fault::Capture) else {
             panic!("bad mark accepted")
@@ -594,7 +622,8 @@ async fn survival(
         "power" | "end" | "fall" => b"p",
         _ => b"r",
     };
-    console.panic_expected = case == "panic";
+    console.reader.mark();
+    console.reader.panic_expected = case == "panic";
     for n in 1..=20 {
         assert_eq!(vm.type_in(command), 1);
         let event = tokio::time::timeout(Duration::from_secs(45), async {
@@ -609,7 +638,7 @@ async fn survival(
             }
         })
         .await
-        .expect("no guest shutdown");
+        .unwrap_or_else(|_| console.timeout(vm, "guest shutdown"));
         if case == "fall" {
             assert!(vm.unmark(&mark).is_err(), "unmarked a fallen VM");
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -618,7 +647,7 @@ async fn survival(
                 }
             })
             .await
-            .expect("both processors park without a rewind request");
+            .unwrap_or_else(|_| console.timeout(vm, "both processors parked"));
             println!("FALL run={n} parked=true unmark=refused");
         }
         assert_eq!(
@@ -639,9 +668,10 @@ async fn survival(
             .rewind(&mark)
             .unwrap_or_else(|e| panic!("death {case} rewind {n}: {e:#}"));
         assert_eq!(report.digest, mark.digest);
+        console.cut(n);
         challenge(vm, console, n).await;
         if case == "panic" {
-            assert_eq!(console.panics, n as usize);
+            assert_eq!(console.reader.panics, n as usize);
         }
         println!(
             "SURVIVED case={case} run={n} event={:?} source={} pages={} hash={}",
