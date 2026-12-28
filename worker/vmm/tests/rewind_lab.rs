@@ -5,6 +5,8 @@
 mod disk;
 #[path = "support/guest.rs"]
 mod guest;
+#[path = "support/notebook.rs"]
+mod notebook;
 #[path = "support/reader.rs"]
 mod reader;
 
@@ -213,9 +215,9 @@ async fn boot(case: &str) {
     let volume = virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME));
     let scratch = matches!(
         case,
-        "disk" | "disk-smoke" | "disk-unfrozen" | "disk-hot" | "disk-all"
+        "notebook" | "ordinary" | "disk" | "disk-smoke" | "disk-unfrozen" | "disk-hot" | "disk-all"
     )
-    .then(|| disk::Lab::new(&disk, &volume));
+    .then(|| disk::Lab::new(&disk, &volume, case == "ordinary"));
     let _daemon = scratch
         .is_none()
         .then(|| serve_volume(&disk, &volume, 1, false));
@@ -280,12 +282,15 @@ async fn boot(case: &str) {
             kernel: wanted("VIRTAX_TRY_KERNEL").into(),
             command_line: format!(
                 "console=ttyS0 root=/dev/vda {} init=/init panic=-1 {}",
-                if scratch.is_some() {
+                if case == "notebook" {
+                    "rw mulligan.disposable=phase4"
+                } else if scratch.is_some() {
                     "rw mulligan.disposable=phase3"
                 } else {
                     "ro"
                 },
                 match case {
+                    "notebook" => "reboot=k",
                     "disk-unfrozen" => "mulligan.unfrozen=1",
                     "triple" => "reboot=t",
                     "reboot" | "panic" | "end" => "reboot=k",
@@ -305,19 +310,33 @@ async fn boot(case: &str) {
         output,
         reader: Reader::default(),
     };
-    let (mut vm, mut ended) = tokio::task::spawn_blocking(move || {
-        start(
-            &machine(count, size, None),
-            &fittings,
-            &backing,
-            &storage,
-            out,
-            None,
-        )
+    let book = case == "notebook";
+    let (mut vm, mut ended, controller) = tokio::task::spawn_blocking(move || {
+        let machine = machine(count, size, None);
+        if book {
+            let (file, peer) = notebook::inherited();
+            let (endings, ended) = tokio::sync::mpsc::unbounded_channel();
+            let setup = virtax_vmm::vm::Setup {
+                machine: &machine,
+                fittings: &fittings,
+                memory: &backing,
+                storage: &storage,
+                assets: None,
+                out,
+                endings,
+            };
+            let (vm, events) = Vm::start_notebook(setup, file).expect("external slot");
+            (vm, ended, Some((events, peer)))
+        } else {
+            let (vm, ended) = start(&machine, &fittings, &backing, &storage, out, None);
+            (vm, ended, None)
+        }
     })
     .await
     .expect("VM starts");
-    if let Some(disk) = &scratch {
+    if let Some((events, peer)) = controller {
+        notebook::exercise(&mut vm, &mut console, &lab, events, peer);
+    } else if let Some(disk) = &scratch {
         disk.exercise(&mut vm, &mut console, case, &lab).await;
     } else {
         assert_eq!(console.line(&vm, "GUEST uname -r ").await, "6.18.66");

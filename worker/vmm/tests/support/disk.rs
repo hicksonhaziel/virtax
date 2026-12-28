@@ -138,7 +138,7 @@ pub struct Lab {
 }
 
 impl Lab {
-    pub fn new(template: &Path, socket: &Path) -> Self {
+    pub fn new(template: &Path, socket: &Path, ordinary: bool) -> Self {
         let image = File::open(template).expect("open read-only template");
         let meta = image.metadata().expect("template size");
         assert!(meta.is_file() && meta.len() == SIZE);
@@ -177,18 +177,23 @@ impl Lab {
             let watcher =
                 vhost::Watcher::start(Arc::new(vhost::FileSystem(std::env::temp_dir())), 0)?;
             let (stream, _) = listener.accept()?;
-            vhost::serve(
-                stream,
-                served,
-                [7; vhost::ID_BYTES],
-                1,
-                vhost::Around {
-                    channel: &vhost::Channel::default(),
-                    watcher: &watcher,
-                    volume: VOLUME,
-                    mapped: &Arc::default(),
-                },
-            )
+            let around = vhost::Around {
+                channel: &vhost::Channel::default(),
+                watcher: &watcher,
+                volume: VOLUME,
+                mapped: &Arc::default(),
+            };
+            if ordinary {
+                vhost::serve(
+                    stream,
+                    served.backing.clone(),
+                    [7; vhost::ID_BYTES],
+                    1,
+                    around,
+                )
+            } else {
+                vhost::serve(stream, served, [7; vhost::ID_BYTES], 1, around)
+            }
         });
         Self {
             witness,
@@ -221,6 +226,18 @@ impl Lab {
             );
         } else {
             assert_eq!(status, "frozen");
+        }
+        if case == "ordinary" {
+            let err = vm.mark().err().expect("ordinary disk refused");
+            println!("REFUSED ordinary {err:#}");
+            assert!(format!("{err:#}").contains("volume has no scratch layer"));
+            assert!(!vm.is_parked());
+            assert_eq!(vm.type_in(b"v"), 1);
+            assert_eq!(console.line(vm, "DISK ").await, "empty amcheck=ok");
+            assert_eq!(vm.fallen(), None);
+            assert!(self.witness.baseline.get().is_none());
+            println!("ORDINARY running=true guest=ok");
+            return;
         }
         let before = self.backing.counters();
         let mark = vm.mark().expect("mark scratch root");
@@ -257,6 +274,7 @@ impl Lab {
                     _ => (vec![b'f'], String::from("full")),
                 }
             };
+            console.reader.replacing_root = op[0] == b'm';
             assert_eq!(vm.type_in(&op), op.len());
             let got = console.line(vm, "DISK ").await;
             if op[0] == b'd' {
@@ -307,6 +325,7 @@ impl Lab {
                 assert_eq!(report.digest, mark.digest);
             }
             console.cut(n);
+            console.reader.replacing_root = false;
             if !live {
                 assert_eq!(self.scratch.pages(), 0);
             }

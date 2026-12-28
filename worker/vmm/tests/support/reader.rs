@@ -32,6 +32,7 @@ pub struct Reader {
     tail: VecDeque<u8>,
     run: Option<u32>,
     pub panic_expected: bool,
+    pub replacing_root: bool,
     pub panics: usize,
     kernel: usize,
     cuts: usize,
@@ -54,6 +55,10 @@ impl Reader {
 
     fn inspect(&mut self, line: &str) {
         assert!(!line.contains("COUNTER ERROR"), "{line}");
+        assert!(
+            self.replacing_root || !line.contains("EXT4-fs error"),
+            "{line}"
+        );
         if line.contains("Kernel panic") {
             assert!(self.panic_expected, "unexpected panic: {line}");
             self.panics += 1;
@@ -234,6 +239,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "EXT4-fs error")]
+    fn a_restored_root_cannot_report_damage() {
+        let mut r = Reader {
+            replacing_root: true,
+            ..Reader::default()
+        };
+        r.feed(b"[    1.1] EXT4-fs error\n");
+        r.cut(1);
+        r.replacing_root = false;
+        r.feed(b"[    1.2] EXT4-fs error\n");
+        r.finish();
     }
 
     #[test]
