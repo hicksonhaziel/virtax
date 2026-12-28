@@ -1,6 +1,8 @@
-//! One isolated VM. The counter lives on tmpfs and the disk export is read-only.
+//! One isolated VM. Only disk experiments attach a writable scratch volume.
 #![cfg(target_arch = "x86_64")]
 
+#[path = "support/disk.rs"]
+mod disk;
 #[path = "support/guest.rs"]
 mod guest;
 #[path = "support/reader.rs"]
@@ -130,7 +132,8 @@ impl Console {
     }
 
     async fn line(&mut self, vm: &Vm, label: &str) -> String {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        let timeout = if label == "DISK " { 180 } else { 30 };
+        tokio::time::timeout(Duration::from_secs(timeout), async {
             loop {
                 if let Some(answer) = self.reader.take(label) {
                     return answer;
@@ -207,12 +210,15 @@ async fn boot(case: &str) {
     let socket = directory.path().join("blocks.sock");
     let vhost = directory.path().join("vhost");
     std::fs::create_dir(&vhost).expect("vhost directory");
-    let _daemon = serve_volume(
-        &disk,
-        &virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
-        1,
-        false,
-    );
+    let volume = virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME));
+    let scratch = matches!(
+        case,
+        "disk" | "disk-smoke" | "disk-unfrozen" | "disk-hot" | "disk-all"
+    )
+    .then(|| disk::Lab::new(&disk, &volume));
+    let _daemon = scratch
+        .is_none()
+        .then(|| serve_volume(&disk, &volume, 1, false));
     let stop = CancellationToken::new();
     let router = Server::builder().add_service(StorageServer::new(StandIn {
         volumes: BTreeSet::from([VOLUME.to_owned()]),
@@ -253,7 +259,11 @@ async fn boot(case: &str) {
             | "fall"
             | "capture"
     );
-    let size = if loaded { 512 << 20 } else { RAM };
+    let size = if loaded || scratch.is_some() {
+        512 << 20
+    } else {
+        RAM
+    };
     let count = if matches!(case, "two" | "fall") { 2 } else { 1 };
     let lab = Lab::new(size);
     if case == "rpc" {
@@ -269,8 +279,14 @@ async fn boot(case: &str) {
         boot: fitting::Boot::Kernel {
             kernel: wanted("VIRTAX_TRY_KERNEL").into(),
             command_line: format!(
-                "console=ttyS0 root=/dev/vda ro init=/init panic=-1 {}",
+                "console=ttyS0 root=/dev/vda {} init=/init panic=-1 {}",
+                if scratch.is_some() {
+                    "rw mulligan.disposable=phase3"
+                } else {
+                    "ro"
+                },
                 match case {
+                    "disk-unfrozen" => "mulligan.unfrozen=1",
                     "triple" => "reboot=t",
                     "reboot" | "panic" | "end" => "reboot=k",
                     _ => "",
@@ -301,24 +317,31 @@ async fn boot(case: &str) {
     })
     .await
     .expect("VM starts");
-    assert_eq!(console.line(&vm, "GUEST uname -r ").await, "6.18.66");
-    if matches!(
-        case,
-        "power" | "panic" | "triple" | "reboot" | "end" | "fall" | "capture"
-    ) {
-        survival(&mut vm, &mut console, &mut ended, case).await;
-    } else if loaded {
-        under_load(&mut vm, &mut console, case).await;
-    } else if case == "memory" {
-        memory_only(&vm, &lab, &mut console).await;
+    if let Some(disk) = &scratch {
+        disk.exercise(&mut vm, &mut console, case, &lab).await;
     } else {
-        rewind(&mut vm, &lab, &mut console, case).await;
+        assert_eq!(console.line(&vm, "GUEST uname -r ").await, "6.18.66");
+        if matches!(
+            case,
+            "power" | "panic" | "triple" | "reboot" | "end" | "fall" | "capture"
+        ) {
+            survival(&mut vm, &mut console, &mut ended, case).await;
+        } else if loaded {
+            under_load(&mut vm, &mut console, case).await;
+        } else if case == "memory" {
+            memory_only(&vm, &lab, &mut console).await;
+        } else {
+            rewind(&mut vm, &lab, &mut console, case).await;
+        }
     }
     console.collect();
     console.reader.finish();
     tokio::task::spawn_blocking(move || drop(vm))
         .await
         .expect("VM drops");
+    if let Some(disk) = scratch {
+        disk.close();
+    }
     stop.cancel();
     serving.await.expect("service task").expect("serve storage");
 }
