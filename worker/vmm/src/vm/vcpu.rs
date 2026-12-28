@@ -20,6 +20,12 @@ pub enum Wanted {
 }
 
 struct GateState {
+    #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+    marked: bool,
+    #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+    forward_ports: bool,
+    #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+    fallen: Option<(Ending, &'static str)>,
     wanted: Wanted,
     parked: usize,
     present: Vec<bool>,
@@ -40,6 +46,12 @@ impl Gate {
     pub fn new(wanted: Wanted, present: Vec<bool>) -> Self {
         Self {
             state: Mutex::new(GateState {
+                #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+                marked: false,
+                #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+                forward_ports: false,
+                #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+                fallen: None,
                 wanted,
                 parked: 0,
                 present,
@@ -49,6 +61,19 @@ impl Gate {
             }),
             changed: Condvar::new(),
         }
+    }
+
+    #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+    pub(crate) fn fall(&self, ending: &Ending, source: &'static str) -> bool {
+        let mut state = lock(&self.state);
+        if !state.marked || state.wanted == Wanted::Stop || (source != "KVM" && state.forward_ports)
+        {
+            return false;
+        }
+        state.fallen.get_or_insert_with(|| (ending.clone(), source));
+        state.wanted = Wanted::Pause;
+        self.changed.notify_all();
+        true
     }
 
     pub fn set_present(&self, id: usize, present: bool) {
@@ -339,6 +364,23 @@ impl Processors {
     }
 
     #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    pub(super) fn watch_endings(&self, marked: bool, forward_ports: bool) {
+        let mut state = lock(&self.gate.state);
+        state.marked = marked;
+        state.forward_ports = forward_ports;
+    }
+
+    #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+    pub(super) fn fallen(&self, consume: bool) -> Option<(Ending, &'static str)> {
+        let mut state = lock(&self.gate.state);
+        if consume {
+            state.fallen.take()
+        } else {
+            state.fallen.clone()
+        }
+    }
+
+    #[cfg(all(feature = "testing", target_arch = "x86_64"))]
     pub(super) fn parked(&self) -> bool {
         let state = lock(&self.gate.state);
         state.wanted == Wanted::Pause && state.parked == self.running.len()
@@ -494,6 +536,11 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
                 // before the pause, so that a state taken now has it.
                 buses.psci.before_run(id, &vcpu);
                 if let Some(ending) = settle(id, &mut vcpu, buses) {
+                    #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+                    if !gate.fall(&ending, "KVM") {
+                        break Some(ending);
+                    }
+                    #[cfg(not(all(feature = "testing", target_arch = "x86_64")))]
                     break Some(ending);
                 }
                 drop(vcpu);
@@ -509,7 +556,19 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
         match step(id, &mut vcpu, buses) {
             Step::Went => {}
             Step::Interrupted => vcpu.set_kvm_immediate_exit(0),
-            Step::Ended(ending) => break Some(ending),
+            Step::Ended(ending) => {
+                #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+                if matches!(ending, Ending::Reset | Ending::PowerOff) && gate.fall(&ending, "KVM") {
+                    // Shutdown has no pending port access. Never enter KVM
+                    // again until the machine has been restored.
+                    drop(vcpu);
+                    if gate.park(id) == Wanted::Stop {
+                        break None;
+                    }
+                    continue;
+                }
+                break Some(ending);
+            }
         }
     };
     RUN.with(|run| run.set(null_mut()));

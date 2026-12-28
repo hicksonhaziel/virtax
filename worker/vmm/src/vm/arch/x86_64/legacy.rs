@@ -15,11 +15,20 @@ const KEYBOARD_RESET: u8 = 0xfe;
 
 pub struct Power {
     endings: UnboundedSender<Ending>,
+    #[cfg(feature = "testing")]
+    gate: std::sync::Arc<crate::vm::vcpu::Gate>,
 }
 
 impl Power {
-    pub fn new(endings: UnboundedSender<Ending>) -> Self {
-        Self { endings }
+    pub fn new(
+        endings: UnboundedSender<Ending>,
+        #[cfg(feature = "testing")] gate: std::sync::Arc<crate::vm::vcpu::Gate>,
+    ) -> Self {
+        Self {
+            endings,
+            #[cfg(feature = "testing")]
+            gate,
+        }
     }
 }
 
@@ -40,17 +49,30 @@ impl Device for Power {
             _ => return,
         };
         tracing::info!(?ending, "the machine asks to end");
+        #[cfg(feature = "testing")]
+        if self.gate.fall(&ending, "power") {
+            return;
+        }
         let _ = self.endings.send(ending);
     }
 }
 
 pub struct Keyboard {
     endings: UnboundedSender<Ending>,
+    #[cfg(feature = "testing")]
+    gate: std::sync::Arc<crate::vm::vcpu::Gate>,
 }
 
 impl Keyboard {
-    pub fn new(endings: UnboundedSender<Ending>) -> Self {
-        Self { endings }
+    pub fn new(
+        endings: UnboundedSender<Ending>,
+        #[cfg(feature = "testing")] gate: std::sync::Arc<crate::vm::vcpu::Gate>,
+    ) -> Self {
+        Self {
+            endings,
+            #[cfg(feature = "testing")]
+            gate,
+        }
     }
 }
 
@@ -62,6 +84,10 @@ impl Device for Keyboard {
     fn write(&mut self, offset: u64, data: &[u8]) {
         if offset == 4 && data.first() == Some(&KEYBOARD_RESET) {
             tracing::debug!("the machine resets itself through the keyboard controller");
+            #[cfg(feature = "testing")]
+            if self.gate.fall(&Ending::Reset, "keyboard") {
+                return;
+            }
             let _ = self.endings.send(Ending::Reset);
         }
     }

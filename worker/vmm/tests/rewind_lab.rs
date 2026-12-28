@@ -96,6 +96,8 @@ impl Drop for Lab {
 struct Console {
     output: serial::Written,
     pending: String,
+    panic_expected: bool,
+    panics: usize,
 }
 
 impl Console {
@@ -106,7 +108,11 @@ impl Console {
                     let line: String = self.pending.drain(..=index).collect();
                     let line = line.trim_end();
                     println!("{line}");
-                    assert!(!line.contains("COUNTER ERROR") && !line.contains("Kernel panic"));
+                    assert!(!line.contains("COUNTER ERROR"));
+                    if line.contains("Kernel panic") {
+                        assert!(self.panic_expected, "unexpected panic");
+                        self.panics += 1;
+                    }
                     if let Some(answer) = line.strip_prefix(label) {
                         return answer.to_owned();
                     }
@@ -251,8 +257,10 @@ async fn boot(case: &str) {
     let mut console = Console {
         output,
         pending: String::new(),
+        panic_expected: false,
+        panics: 0,
     };
-    let (mut vm, _ended) = tokio::task::spawn_blocking(move || {
+    let (mut vm, mut ended) = tokio::task::spawn_blocking(move || {
         start(
             &machine(count, size, None),
             &fittings,
@@ -265,7 +273,12 @@ async fn boot(case: &str) {
     .await
     .expect("VM starts");
     assert_eq!(console.line("GUEST uname -r ").await, "6.18.66");
-    if loaded {
+    if matches!(
+        case,
+        "power" | "panic" | "triple" | "reboot" | "end" | "capture"
+    ) {
+        survival(&mut vm, &mut console, &mut ended, case).await;
+    } else if loaded {
         under_load(&mut vm, &mut console, case).await;
     } else if case == "memory" {
         memory_only(&vm, &lab, &mut console).await;
@@ -487,4 +500,83 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
         );
     }
     vm.unmark(&mark).expect("unmark");
+}
+
+async fn survival(
+    vm: &mut Vm,
+    console: &mut Console,
+    ended: &mut tokio::sync::mpsc::UnboundedReceiver<virtax_vmm::vm::Ending>,
+    case: &str,
+) {
+    use virtax_vmm::vm::Ending;
+    console.line("READY ").await;
+    if case == "capture" {
+        let Err(error) = vm.mark_with(Fault::Capture) else {
+            panic!("bad mark accepted")
+        };
+        assert!(error.to_string().contains("injected capture failure"));
+        assert!(!vm.is_parked());
+        challenge(vm, console, 42).await;
+        let mark = vm.mark().expect("can mark after a capture error");
+        vm.unmark(&mark).expect("unmark");
+        challenge(vm, console, 43).await;
+        println!("RECOVERED failed mark resumed and a new mark was possible");
+        return;
+    }
+    let mark = vm
+        .mark_with(if case == "end" {
+            Fault::Port
+        } else {
+            Fault::None
+        })
+        .expect("mark idle machine");
+    let command = match case {
+        "panic" => b"c",
+        "power" | "end" => b"p",
+        _ => b"r",
+    };
+    console.panic_expected = case == "panic";
+    for n in 1..=20 {
+        assert_eq!(vm.type_in(command), 1);
+        let event = tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                if let Some(event) = vm.fallen() {
+                    break event;
+                }
+                tokio::select! {
+                    ending=ended.recv()=>panic!("machine ended instead of parking: {ending:?}"),
+                    ()=tokio::time::sleep(Duration::from_millis(1))=>{}
+                }
+            }
+        })
+        .await
+        .expect("no guest shutdown");
+        assert_eq!(
+            event.0,
+            if case == "power" {
+                Ending::PowerOff
+            } else {
+                Ending::Reset
+            }
+        );
+        if case == "triple" {
+            assert_eq!(event.1, "KVM");
+        }
+        if case == "reboot" {
+            assert_ne!(event.1, "KVM");
+        }
+        let report = vm
+            .rewind(&mark)
+            .unwrap_or_else(|e| panic!("death {case} rewind {n}: {e:#}"));
+        assert_eq!(report.digest, mark.digest);
+        challenge(vm, console, n).await;
+        if case == "panic" {
+            assert_eq!(console.panics, n as usize);
+        }
+        println!(
+            "SURVIVED case={case} run={n} event={:?} source={} pages={} hash={}",
+            event.0, event.1, report.released, report.digest
+        );
+    }
+    vm.unmark(&mark).expect("unmark after shutdown");
 }

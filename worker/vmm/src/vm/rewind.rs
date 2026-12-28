@@ -86,6 +86,8 @@ pub enum Fault {
     WallClock,
     Translations,
     Adjust,
+    Capture,
+    Port,
     Held,
     Queue,
     Ioapic,
@@ -150,12 +152,20 @@ impl Vm {
     /// The caller owns the module's control plane for the entire mark.
     /// No background captures, swaps or topology changes are allowed.
     pub fn mark(&mut self) -> anyhow::Result<Mark> {
+        self.mark_with(Fault::None)
+    }
+
+    pub fn fallen(&self) -> Option<(super::Ending, &'static str)> {
+        self.processors.fallen(false)
+    }
+
+    pub fn mark_with(&mut self, fault: Fault) -> anyhow::Result<Mark> {
         self.unmarked()?;
         self.lab_memory()?;
         let control = Control::open()?;
         ensure!(!self.is_parked(), "cannot mark a paused machine");
         self.module.as_mut().context("no memory")?.active = true;
-        let result = self.capture(control);
+        let result = self.capture(control, fault);
         if result.is_err() {
             self.module.as_mut().context("no memory")?.active = false;
             if self.is_parked() {
@@ -167,9 +177,13 @@ impl Vm {
         result
     }
 
-    fn capture(&mut self, control: Control) -> anyhow::Result<Mark> {
+    fn capture(&mut self, control: Control, fault: Fault) -> anyhow::Result<Mark> {
         self.parked()?;
         let (state, _) = self.save_timed()?;
+        ensure!(
+            fault != Fault::Capture,
+            "injected capture failure after device quiesce"
+        );
         let module = self.lab_memory()?;
         let before = module.region(&control, self.size)?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -205,6 +219,7 @@ impl Vm {
             bytes,
             taken_at: Instant::now(),
         };
+        self.processors.watch_endings(true, fault == Fault::Port);
         self.run();
         Ok(mark)
     }
@@ -223,6 +238,7 @@ impl Vm {
                 && module.region(&mark.control, self.size)?.own == mark.top,
             "stale mark"
         );
+        self.processors.watch_endings(false, false);
         self.module.as_mut().context("no memory")?.active = false;
         Ok(())
     }
@@ -298,7 +314,7 @@ impl Vm {
             "stale mark"
         );
         ensure!(
-            !self.is_parked(),
+            !self.is_parked() || self.fallen().is_some(),
             "previous operation left the machine parked"
         );
         let mut steps = Taken::new();
@@ -309,6 +325,7 @@ impl Vm {
         };
         let module = self.lab_memory()?;
         self.parked()?;
+        self.processors.fallen(true);
         step("pause");
         lock(&self.root).quiesce()?;
         step("quiesce");

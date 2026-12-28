@@ -1268,6 +1268,8 @@ impl Built {
             &root,
             clock.clone(),
             &endings,
+            #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+            &gate,
             &irqchip,
             &vm,
         );

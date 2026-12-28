@@ -266,6 +266,7 @@ pub fn devices(
     root: &Arc<Mutex<Root>>,
     clock: Arc<Mutex<Clock>>,
     endings: &UnboundedSender<Ending>,
+    #[cfg(feature = "testing")] gate: &Arc<crate::vm::vcpu::Gate>,
     _irqchip: &Irqchip,
     _vm: &Arc<VmFd>,
 ) {
@@ -273,12 +274,20 @@ pub fn devices(
     ports.insert(
         u64::from(layout::I8042),
         5,
-        shared(legacy::Keyboard::new(endings.clone())),
+        shared(legacy::Keyboard::new(
+            endings.clone(),
+            #[cfg(feature = "testing")]
+            gate.clone(),
+        )),
     );
     ports.insert(
         u64::from(layout::POWER),
         3,
-        shared(legacy::Power::new(endings.clone())),
+        shared(legacy::Power::new(
+            endings.clone(),
+            #[cfg(feature = "testing")]
+            gate.clone(),
+        )),
     );
     ports.insert(u64::from(layout::CLOCK), 2, clock);
     let (ecam, configuration) = pci::devices(root);
