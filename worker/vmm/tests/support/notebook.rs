@@ -95,7 +95,11 @@ pub fn exercise(
         "hot" => Policy::Hot,
         _ => panic!("unknown policy"),
     };
-    mark.set_policy(policy);
+    if policy == Policy::default() {
+        println!("Using the mark's default release policy");
+    } else {
+        mark.set_policy(policy);
+    }
     println!("POLICY {policy:?} cpus=2");
     println!("NOTEBOOK mark={} ms={limit}", mark.digest);
     layers(lab);

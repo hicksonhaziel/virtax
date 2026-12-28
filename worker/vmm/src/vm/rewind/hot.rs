@@ -8,9 +8,9 @@ use super::{PAGE, arch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum Policy {
-    #[default]
     All,
     Runs,
+    #[default]
     Hot,
 }
 

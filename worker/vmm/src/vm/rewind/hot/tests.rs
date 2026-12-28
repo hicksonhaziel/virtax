@@ -10,6 +10,35 @@ fn pages(first: u64, n: u64) -> Pages {
 }
 
 #[test]
+fn new_marks_learn_independently() {
+    let mut trained = History::default();
+    assert_eq!(trained.policy, Policy::Hot);
+    let held = [pages(0, 12)];
+    for _ in 0..3 {
+        trained.select(&held, 1024).unwrap();
+    }
+    assert!(!trained.hot.is_empty());
+    let mut next = History::default();
+    for _ in 0..2 {
+        next.select(&held, 1024).unwrap();
+        assert!(next.hot.is_empty());
+    }
+    assert!(!trained.hot.is_empty());
+}
+
+#[test]
+fn incomplete_release_refuses_the_return() {
+    let guest = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 65536)]).unwrap();
+    let mut history = History::default();
+    let err = history
+        .reset(&guest, &[0; 65536], &[pages(0, 2)], true, |_, count| {
+            Ok(count - 1)
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("short release"));
+}
+
+#[test]
 fn high_frequent_pages_beat_low_intermittent_pages() {
     let mut h = History::default();
     for _ in 0..2 {
