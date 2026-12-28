@@ -47,7 +47,9 @@ tonic-prost-build.workspace = true
 
 [features]
 # Hooks only the vmm's own tests turn on: never in a build that runs machines.
-testing = []
+testing = ["rewind"]
+# Opt in to the x86 read-only rewind orders.
+rewind = []
 
 [dev-dependencies]
 virtax-vmm = { path = ".", features = ["testing"] }

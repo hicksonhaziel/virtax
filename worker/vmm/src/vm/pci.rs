@@ -35,11 +35,11 @@ pub trait Function: Send {
     fn thaw(&mut self);
     fn save(&mut self) -> anyhow::Result<saved::Device>;
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
-    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     fn stage(&mut self, _device: &saved::Device, _keep: bool) -> anyhow::Result<()> {
         anyhow::bail!("device does not support live restore")
     }
-    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     fn quiet(&self) -> bool {
         false
     }
@@ -610,14 +610,14 @@ impl Root {
         Ok(saved)
     }
 
-    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     pub(super) fn quiet(&mut self) -> bool {
         self.functions().all(|f| f.quiet())
     }
 
     /// A marked machine cannot change slots. Keep the backends stopped
     /// until the controller, processor and clock checks have all passed.
-    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     pub(super) fn stage(&mut self, state: &saved::State, keep: bool) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.functions().count() == state.devices.len(),

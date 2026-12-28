@@ -25,7 +25,7 @@ pub use state::{
     Host, Still, chips_early, msrs_carried, msrs_here, processor_as, restore_chips,
     restore_processor, run_on, save_chips, save_processor, shown_here, shown_saved, still,
 };
-#[cfg(feature = "testing")]
+#[cfg(feature = "rewind")]
 pub(crate) use state::{restore_interrupts, rewind};
 
 pub const ARCHITECTURE: crate::proto::saved::Architecture =
@@ -266,7 +266,7 @@ pub fn devices(
     root: &Arc<Mutex<Root>>,
     clock: Arc<Mutex<Clock>>,
     endings: &UnboundedSender<Ending>,
-    #[cfg(feature = "testing")] gate: &Arc<crate::vm::vcpu::Gate>,
+    #[cfg(feature = "rewind")] gate: &Arc<crate::vm::vcpu::Gate>,
     _irqchip: &Irqchip,
     _vm: &Arc<VmFd>,
 ) {
@@ -276,7 +276,7 @@ pub fn devices(
         5,
         shared(legacy::Keyboard::new(
             endings.clone(),
-            #[cfg(feature = "testing")]
+            #[cfg(feature = "rewind")]
             gate.clone(),
         )),
     );
@@ -285,7 +285,7 @@ pub fn devices(
         3,
         shared(legacy::Power::new(
             endings.clone(),
-            #[cfg(feature = "testing")]
+            #[cfg(feature = "rewind")]
             gate.clone(),
         )),
     );

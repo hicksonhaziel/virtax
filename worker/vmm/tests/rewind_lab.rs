@@ -225,12 +225,19 @@ async fn boot(case: &str) {
             | "reboot"
             | "triple"
             | "end"
+            | "rpc"
             | "two"
             | "capture"
     );
     let size = if loaded { 512 << 20 } else { RAM };
     let count = if case == "two" { 2 } else { 1 };
     let lab = Lab::new(size);
+    if case == "rpc" {
+        orders(storage, directory.path(), stop.clone(), &lab).await;
+        stop.cancel();
+        serving.await.expect("service task").expect("serve storage");
+        return;
+    }
     let backing = Backing::Module(lab.name.clone());
     let fittings = Fittings {
         interrupt_controller: fitting::InterruptController::GicV3,
@@ -579,4 +586,138 @@ async fn survival(
         );
     }
     vm.unmark(&mark).expect("unmark after shutdown");
+}
+
+async fn orders(storage: Storage, path: &std::path::Path, stop: CancellationToken, lab: &Lab) {
+    use tokio_stream::wrappers::ReceiverStream;
+    use virtax_vmm::{
+        orders::Orders, proto as wire, rewind_answer::Refusal, vmm_client::VmmClient,
+        vmm_server::VmmServer,
+    };
+    let socket = path.join("orders.sock");
+    let orders =
+        Orders::new(storage, path.into(), stop.clone()).prove(std::num::NonZeroU64::new(2));
+    let router = Server::builder().add_service(VmmServer::new(orders));
+    let serving = {
+        let socket = socket.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move { virtax_program::serve_unix(router, &socket, stop).await })
+    };
+    let began = Instant::now();
+    while !socket.exists() {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        tokio::task::yield_now().await;
+    }
+    let mut vmm = VmmClient::new(virtax_program::unix_channel(socket));
+    let (_typing, typed) = tokio::sync::mpsc::channel(16);
+    let mut console = vmm
+        .console(ReceiverStream::new(typed))
+        .await
+        .expect("follow console")
+        .into_inner();
+    vmm.take(wire::TakeRequest {
+        machine: Some(machine(1, lab.region.size.0, None).into()),
+        fittings: Some(wire::Fittings {
+            boot: Some(wire::fittings::Boot::Kernel(wire::KernelBoot {
+                kernel: wanted("VIRTAX_TRY_KERNEL"),
+                command_line: "console=ttyS0 root=/dev/vda ro init=/init panic=-1".into(),
+                initramfs: None,
+            })),
+            memory: Some(lab.name.to_string()),
+            ..Default::default()
+        }),
+    })
+    .await
+    .expect("take machine");
+    vmm.start(wire::StartRequest::default())
+        .await
+        .expect("start guest");
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let mut text = String::new();
+        while !text.contains("READY unix tcp direct timer fork") {
+            let next = console
+                .message()
+                .await
+                .expect("read console")
+                .expect("console closed");
+            text.push_str(&String::from_utf8_lossy(&next.bytes));
+            assert!(!text.contains("Kernel panic"), "{text}");
+        }
+        assert!(text.contains("GUEST uname -r 6.18.66"));
+    })
+    .await
+    .expect("guest ready");
+    let stale = wire::RewindRequest {
+        mark: "old".into(),
+        full: false,
+    };
+    assert_eq!(
+        vmm.rewind(stale.clone())
+            .await
+            .expect("rewind without mark")
+            .into_inner()
+            .refusal(),
+        Refusal::NoMark
+    );
+    let answer = vmm
+        .mark(wire::MarkRequest {})
+        .await
+        .expect("mark")
+        .into_inner();
+    assert_eq!(answer.refusal(), Refusal::None);
+    assert_eq!(answer.ram_sha256.len(), 64);
+    assert_eq!(
+        vmm.mark(wire::MarkRequest {})
+            .await
+            .expect("second mark")
+            .into_inner()
+            .refusal(),
+        Refusal::Busy
+    );
+    assert_eq!(
+        vmm.rewind(stale)
+            .await
+            .expect("stale rewind")
+            .into_inner()
+            .refusal(),
+        Refusal::StaleMark
+    );
+    assert!(vmm.pause(wire::PauseRequest {}).await.is_err());
+    println!(
+        "RPC no_mark busy stale_mark pause_refused mark={}",
+        answer.ram_sha256
+    );
+    for n in 1..=3 {
+        let reply = vmm
+            .rewind(wire::RewindRequest {
+                mark: answer.mark.clone(),
+                full: n == 3,
+            })
+            .await
+            .expect("rewind")
+            .into_inner();
+        assert_eq!(reply.refusal(), Refusal::None);
+        assert_eq!(reply.steps.last().expect("step timings").name, "resume");
+        assert_eq!(
+            reply.ram_sha256,
+            if n == 1 { "" } else { &answer.ram_sha256 }
+        );
+        println!(
+            "RPC rewind={n} pages={} steps={} digest={}",
+            reply.released,
+            reply.steps.len(),
+            reply.ram_sha256
+        );
+    }
+    let reply = vmm
+        .unmark(wire::UnmarkRequest { mark: answer.mark })
+        .await
+        .expect("unmark")
+        .into_inner();
+    assert_eq!(reply.refusal(), Refusal::None);
+    vmm.stop(wire::StopRequest::default()).await.expect("stop");
+    drop(console);
+    drop(vmm);
+    stop.cancel();
+    serving.await.expect("orders task").expect("serve orders");
 }

@@ -14,6 +14,9 @@ service Vmm {
   rpc Restore(RestoreRequest) returns (Busy);
   rpc Throttle(ThrottleRequest) returns (Busy);
   rpc Stop(StopRequest) returns (Busy);
+  rpc Mark(MarkRequest) returns (RewindAnswer);
+  rpc Rewind(RewindRequest) returns (RewindAnswer);
+  rpc Unmark(UnmarkRequest) returns (RewindAnswer);
   rpc Pause(PauseRequest) returns (Busy);
   rpc Resume(ResumeRequest) returns (Busy);
   rpc Save(SaveRequest) returns (Saved);
@@ -194,6 +197,35 @@ message StartRequest {
 
 message StopRequest {
   optional double grace = 1;
+}
+
+message MarkRequest {}
+
+message RewindRequest {
+  string mark = 1;
+  bool full = 2;
+}
+
+message UnmarkRequest {
+  string mark = 1;
+}
+
+message RewindAnswer {
+  enum Refusal {
+    NONE = 0;
+    NO_MARK = 1;
+    STALE_MARK = 2;
+    BUSY = 3;
+  }
+  message Step {
+    string name = 1;
+    uint64 micros = 2;
+  }
+  Refusal refusal = 1;
+  string mark = 2;
+  uint64 released = 3;
+  repeated Step steps = 4;
+  string ram_sha256 = 5;
 }
 
 message PauseRequest {}

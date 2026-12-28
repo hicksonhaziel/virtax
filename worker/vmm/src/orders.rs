@@ -73,7 +73,12 @@ where
     }
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+mod rewind;
+
 struct Held {
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    mark: Option<(crate::vm::rewind::Mark, u64)>,
     machine: Machine,
     fittings: Fittings,
     phase: Phase,
@@ -116,6 +121,8 @@ struct Shared {
 
 #[derive(Clone)]
 pub struct Orders {
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    prove: Option<std::num::NonZeroU64>,
     shared: Arc<Shared>,
     console: broadcast::Sender<Vec<u8>>,
     stopping: CancellationToken,
@@ -668,6 +675,8 @@ impl Orders {
         let holding = Holding::Spare;
         let (changes, _) = watch::channel(answer(&holding));
         Self {
+            #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+            prove: None,
             shared: Arc::new(Shared {
                 storage,
                 assets,
@@ -925,6 +934,10 @@ impl Shared {
                 shared.let_go_late(run, kind, &name);
             }
         }));
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+        {
+            held.mark = None;
+        }
         held.vm = Some(vm);
         held.run = run;
         held.boots += 1;
@@ -971,6 +984,10 @@ impl Shared {
             };
             if held.run != run {
                 return;
+            }
+            #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+            {
+                held.mark = None;
             }
             let vm = held.vm.take();
             held.ending = vm.is_some();
@@ -1284,6 +1301,8 @@ impl vmm_server::Vmm for Orders {
                 }
             }
             let held = Held {
+                #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+                mark: None,
                 machine,
                 fittings,
                 phase: Phase::Stopped,
@@ -1520,6 +1539,10 @@ impl vmm_server::Vmm for Orders {
             if let Some(vm) = &held.vm {
                 vm.going();
             }
+            #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+            {
+                held.mark = None;
+            }
             held.vm = None;
             held.phase = Phase::Stopped;
             let reply = busy(held);
@@ -1527,6 +1550,46 @@ impl vmm_server::Vmm for Orders {
             Ok(Response::new(reply))
         })
         .await
+    }
+
+    async fn mark(
+        &self,
+        _request: Request<proto::MarkRequest>,
+    ) -> Result<Response<proto::RewindAnswer>, Status> {
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+        return self.order(rewind::Order::Mark).await;
+        #[cfg(not(all(target_arch = "x86_64", feature = "rewind")))]
+        Err(Status::unimplemented(
+            "requires x86_64 with the rewind feature",
+        ))
+    }
+
+    async fn rewind(
+        &self,
+        _request: Request<proto::RewindRequest>,
+    ) -> Result<Response<proto::RewindAnswer>, Status> {
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+        return self
+            .order(rewind::Order::Rewind(_request.into_inner()))
+            .await;
+        #[cfg(not(all(target_arch = "x86_64", feature = "rewind")))]
+        Err(Status::unimplemented(
+            "requires x86_64 with the rewind feature",
+        ))
+    }
+
+    async fn unmark(
+        &self,
+        _request: Request<proto::UnmarkRequest>,
+    ) -> Result<Response<proto::RewindAnswer>, Status> {
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+        return self
+            .order(rewind::Order::Unmark(_request.into_inner()))
+            .await;
+        #[cfg(not(all(target_arch = "x86_64", feature = "rewind")))]
+        Err(Status::unimplemented(
+            "requires x86_64 with the rewind feature",
+        ))
     }
 
     async fn pause(
@@ -1544,6 +1607,10 @@ impl vmm_server::Vmm for Orders {
             let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
+            #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+            if held.mark.is_some() {
+                return Err(Status::failed_precondition("unmark before pausing"));
+            }
             // A processor whose thread ended leaves the machine ending: its
             // state is never taken, and it runs on as before until its end
             // stops or restarts it.

@@ -11,7 +11,7 @@ use super::cpu;
 use super::shown::Shown;
 use crate::proto::saved;
 
-#[cfg(feature = "testing")]
+#[cfg(feature = "rewind")]
 #[path = "rewind.rs"]
 pub(crate) mod rewind;
 

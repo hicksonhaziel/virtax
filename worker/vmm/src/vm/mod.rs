@@ -6,7 +6,7 @@ pub mod interrupts;
 pub mod memory;
 pub mod pci;
 pub mod processors;
-#[cfg(all(target_arch = "x86_64", feature = "testing"))]
+#[cfg(all(target_arch = "x86_64", feature = "rewind"))]
 pub mod rewind;
 pub mod serial;
 pub mod vcpu;
@@ -141,9 +141,9 @@ pub enum Unresizable {
 }
 
 pub struct Vm {
-    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     port: (EventFd, serial::Output),
-    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     module: Option<rewind::Module>,
     processors: Processors,
     root: Arc<Mutex<pci::Root>>,
@@ -1023,7 +1023,7 @@ impl How {
 /// A machine built with all but its state: its memory mapped, its devices
 /// made and its processors created, none of them running.
 struct Built {
-    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     module: Option<rewind::Module>,
     shape: Shape,
     machine: Machine,
@@ -1268,7 +1268,7 @@ impl Built {
             &root,
             clock.clone(),
             &endings,
-            #[cfg(all(feature = "testing", target_arch = "x86_64"))]
+            #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
             &gate,
             &irqchip,
             &vm,
@@ -1330,7 +1330,7 @@ impl Built {
             vcpus,
             irqchip,
             room,
-            #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+            #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
             module: rewind::Module::of(backing, &giver),
             giver,
             steps,
@@ -1408,11 +1408,11 @@ impl Built {
     fn finish(self, wanted: Wanted, how: How) -> anyhow::Result<Vm> {
         let paused = tokio::sync::watch::Sender::new(wanted == Wanted::Pause);
         let running = Arc::new(Running::new(wanted != Wanted::Pause));
-        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
         let port = (self.interrupt.try_clone()?, self.out.clone());
         let mut replugs = Vec::new();
         let Built {
-            #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+            #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
             module,
             shape,
             machine,
@@ -1543,9 +1543,9 @@ impl Built {
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
-            #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+            #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
             port,
-            #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+            #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
             module,
             paused_us: std::sync::atomic::AtomicU64::new(0),
             still: Mutex::new(still),
@@ -1767,7 +1767,7 @@ impl Vm {
     }
 
     pub fn resize_processors(&self, cpus: u8) -> std::io::Result<()> {
-        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
         self.unmarked()?;
         let present = self.processors.present();
         let mut count = present.iter().filter(|present| **present).count();
@@ -1802,7 +1802,7 @@ impl Vm {
     }
 
     pub fn resize_memory(&self, memory: u64) -> Result<(), Unresizable> {
-        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
         self.unmarked()?;
         let plugged = self.memory.as_ref().ok_or(Unresizable::NoRoom)?;
         plugged.request((memory.saturating_sub(self.size) / BLOCK * BLOCK).min(plugged.size()));
@@ -1833,7 +1833,7 @@ impl Vm {
         file: Option<&HostFile>,
         storage: &Storage,
     ) -> anyhow::Result<()> {
-        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
         self.unmarked()?;
         let (label, device) = self.maker.block(block, file, storage, None)?;
         let slot = self.maker.add(label, device)?;
@@ -1842,7 +1842,7 @@ impl Vm {
     }
 
     pub fn plug_net(&self, net: &Net, tap: &Tap) -> anyhow::Result<()> {
-        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
         self.unmarked()?;
         let (label, device) = self.maker.net(net, tap)?;
         let slot = self.maker.add(label, device)?;
@@ -1864,7 +1864,7 @@ impl Vm {
     }
 
     pub fn unplug(&self, kind: saved::Kind, name: &str) -> Result<Ejected, Unplugging> {
-        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
         self.unmarked()?;
         let slot = lock(&self.maker.root)
             .slot_of(kind, name)
@@ -1910,7 +1910,7 @@ impl Vm {
     /// link went down meanwhile is joined again; the names of those that
     /// cannot be had back, and the machine stays paused.
     pub fn resume(&self) -> Result<(), Vec<String>> {
-        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
         self.unmarked().map_err(|error| vec![error.to_string()])?;
         self.thaw()?;
         if self.kernel

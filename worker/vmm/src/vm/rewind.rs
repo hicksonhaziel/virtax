@@ -1,5 +1,5 @@
 //! An in-place rewind for the single-processor, read-only disk lab.
-//! The test feature keeps this out of workers with live device queues.
+//! Only opt-in builds expose rewind orders.
 use std::fmt::Write;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -66,6 +66,12 @@ pub struct Mark {
     bytes: Vec<u8>,
     pub digest: String,
     pub taken_at: Instant,
+}
+
+impl Mark {
+    pub(crate) fn id(&self) -> String {
+        self.top.to_string()
+    }
 }
 
 pub struct Report {
@@ -184,6 +190,20 @@ impl Vm {
             fault != Fault::Capture,
             "injected capture failure after device quiesce"
         );
+        for device in &state.devices {
+            match device.kind() {
+                saved::Kind::Block => {
+                    let features = device
+                        .transport
+                        .as_ref()
+                        .context("no block transport")?
+                        .driver_features;
+                    ensure!(features & (1 << 5) != 0, "rewind needs a read-only disk");
+                }
+                saved::Kind::Net => anyhow::bail!("rewind needs isolated networking"),
+                _ => {}
+            }
+        }
         let module = self.lab_memory()?;
         let before = module.region(&control, self.size)?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -15,18 +15,18 @@ const KEYBOARD_RESET: u8 = 0xfe;
 
 pub struct Power {
     endings: UnboundedSender<Ending>,
-    #[cfg(feature = "testing")]
+    #[cfg(feature = "rewind")]
     gate: std::sync::Arc<crate::vm::vcpu::Gate>,
 }
 
 impl Power {
     pub fn new(
         endings: UnboundedSender<Ending>,
-        #[cfg(feature = "testing")] gate: std::sync::Arc<crate::vm::vcpu::Gate>,
+        #[cfg(feature = "rewind")] gate: std::sync::Arc<crate::vm::vcpu::Gate>,
     ) -> Self {
         Self {
             endings,
-            #[cfg(feature = "testing")]
+            #[cfg(feature = "rewind")]
             gate,
         }
     }
@@ -49,7 +49,7 @@ impl Device for Power {
             _ => return,
         };
         tracing::info!(?ending, "the machine asks to end");
-        #[cfg(feature = "testing")]
+        #[cfg(feature = "rewind")]
         if self.gate.fall(&ending, "power") {
             return;
         }
@@ -59,18 +59,18 @@ impl Device for Power {
 
 pub struct Keyboard {
     endings: UnboundedSender<Ending>,
-    #[cfg(feature = "testing")]
+    #[cfg(feature = "rewind")]
     gate: std::sync::Arc<crate::vm::vcpu::Gate>,
 }
 
 impl Keyboard {
     pub fn new(
         endings: UnboundedSender<Ending>,
-        #[cfg(feature = "testing")] gate: std::sync::Arc<crate::vm::vcpu::Gate>,
+        #[cfg(feature = "rewind")] gate: std::sync::Arc<crate::vm::vcpu::Gate>,
     ) -> Self {
         Self {
             endings,
-            #[cfg(feature = "testing")]
+            #[cfg(feature = "rewind")]
             gate,
         }
     }
@@ -84,7 +84,7 @@ impl Device for Keyboard {
     fn write(&mut self, offset: u64, data: &[u8]) {
         if offset == 4 && data.first() == Some(&KEYBOARD_RESET) {
             tracing::debug!("the machine resets itself through the keyboard controller");
-            #[cfg(feature = "testing")]
+            #[cfg(feature = "rewind")]
             if self.gate.fall(&Ending::Reset, "keyboard") {
                 return;
             }
@@ -121,7 +121,7 @@ impl AcpiTimer {
     }
 
     /// What the timer has counted now.
-    #[cfg(feature = "testing")]
+    #[cfg(feature = "rewind")]
     pub(crate) fn base(&self) -> u32 {
         self.from
     }

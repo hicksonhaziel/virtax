@@ -15,6 +15,10 @@ use virtax_vmm::{CLOSING, ENDING, SHUTTING};
 struct Flags {
     #[arg(long)]
     orders: PathBuf,
+    /// Check all RAM on every Nth rewind. Bare --prove checks every rewind.
+    #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+    #[arg(long, num_args = 0..=1, default_missing_value = "1")]
+    prove: Option<std::num::NonZeroU64>,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     storage: PathBuf,
     #[arg(long, default_value = virtax_vmm::assets::CACHE)]
@@ -83,6 +87,8 @@ async fn run(
     let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
     let orders =
         Orders::with_telemetry(storage, flags.assets, stop.clone(), Some(telemetry.sink()));
+    #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+    let orders = orders.prove(flags.prove);
     let layer = GrpcServerLayer::new(
         GrpcTrust::Internal,
         virtax_vmm::proto::METHODS,

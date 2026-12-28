@@ -1299,12 +1299,12 @@ impl Function for Transport {
         Self::save(self)
     }
 
-    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     fn stage(&mut self, device: &saved::Device, keep: bool) -> anyhow::Result<()> {
         self.restore_transport(device, true, keep)
     }
 
-    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     fn quiet(&self) -> bool {
         !self.running() || self.held.is_some()
     }
