@@ -1,115 +1,26 @@
+#[path = "support/guest.rs"]
+mod guest;
+use guest::{Ledger, StandIn, VOLUME, machine, optional, serve_volume, start, wanted};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
-use tonic::{Request, Response, Status};
-use virtax_machine::{
-    Block, BlockName, Blocks, Boot, By, Bytes, Machine, MachineAddress, MachineId, Most, Net,
-    NetName, VolumeName,
-};
-use virtax_storage::storage_server::{self, StorageServer};
-use virtax_storage::{AttachAnswer, AttachRequest, DetachAnswer, DetachRequest};
+use virtax_machine::{Bytes, NetName, VolumeName};
+use virtax_storage::storage_server::StorageServer;
 use virtax_vmm::fitting::{self, Fittings};
 use virtax_vmm::storage::Storage;
-use virtax_vmm::vm::{Backing, Beginning, Ending, Setup, Vm, memory};
+use virtax_vmm::vm::{Backing, Vm, memory};
 
 const BOOT: Duration = Duration::from_secs(60);
 const UP: &str = "virtax-guest: up";
-const VOLUME: &str = "virtax-try-root";
-
-fn wanted(name: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
-}
-
-#[derive(Default)]
-struct Ledger {
-    attached: Vec<String>,
-    detached: Vec<String>,
-}
-
-#[derive(Clone)]
-struct StandIn {
-    volumes: BTreeSet<String>,
-    ledger: Arc<Mutex<Ledger>>,
-}
-
-#[tonic::async_trait]
-impl storage_server::Storage for StandIn {
-    async fn attach(
-        &self,
-        request: Request<AttachRequest>,
-    ) -> Result<Response<AttachAnswer>, Status> {
-        let volume = request.into_inner().volume;
-        if !self.volumes.contains(&volume) {
-            return Err(Status::not_found("no such volume"));
-        }
-        self.ledger
-            .lock()
-            .expect("the lock is not poisoned")
-            .attached
-            .push(volume.clone());
-        Ok(Response::new(AttachAnswer {
-            attached: volume,
-            ..Default::default()
-        }))
-    }
-
-    async fn detach(
-        &self,
-        request: Request<DetachRequest>,
-    ) -> Result<Response<DetachAnswer>, Status> {
-        let volume = request.into_inner().volume;
-        self.ledger
-            .lock()
-            .expect("the lock is not poisoned")
-            .detached
-            .push(volume.clone());
-        Ok(Response::new(DetachAnswer {
-            detached: volume,
-            ..Default::default()
-        }))
-    }
-}
-
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn serve_volume(disk: &Path, socket: &Path, queues: u16) -> Daemon {
-    let program =
-        optional("VIRTAX_TRY_STORAGE_DAEMON").unwrap_or_else(|| "qemu-storage-daemon".into());
-    let child = Command::new(program)
-        .arg("--blockdev")
-        .arg(format!(
-            "driver=file,node-name=disk,filename={}",
-            disk.display()
-        ))
-        .arg("--export")
-        .arg(format!(
-            "type=vhost-user-blk,id=export,node-name=disk,addr.type=unix,addr.path={},writable=on,num-queues={queues}",
-            socket.display()
-        ))
-        .spawn()
-        .expect("qemu-storage-daemon starts");
-    let started = Instant::now();
-    while !socket.exists() {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "qemu-storage-daemon never listened"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Daemon(child)
+// All three boots may run in the same test process.
+fn logs() {
+    static LOGS: std::sync::Once = std::sync::Once::new();
+    LOGS.call_once(virtax_program::logs);
 }
 
 struct Console {
@@ -179,10 +90,6 @@ async fn type_line(vm: &Vm, line: &str) {
     }
 }
 
-fn optional(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.is_empty())
-}
-
 fn ping(address: &str) {
     let output = Command::new("ping")
         .args(["-c", "3", "-W", "2", address])
@@ -199,69 +106,10 @@ fn uptime(line: &str) -> f64 {
         .unwrap_or_else(|| panic!("no uptime in {line:?}"))
 }
 
-fn machine(cpus: u32, memory: u64, address: Option<&str>) -> Machine {
-    let root = Block {
-        name: BlockName::from("root"),
-        volume: VolumeName::from(VOLUME),
-    };
-    Machine {
-        id: MachineId::from("virtax-try"),
-        cpus,
-        memory: Bytes(memory),
-        most: Most {
-            cpus,
-            memory: Bytes(memory),
-        },
-        blocks: Blocks {
-            first: root,
-            rest: Vec::new(),
-        },
-        boot: Boot {
-            by: By::Kernel,
-            block: BlockName::from("root"),
-        },
-        nets: address
-            .map(|address| Net {
-                name: NetName::from("eth0"),
-                address: MachineAddress::from(address),
-            })
-            .into_iter()
-            .collect(),
-    }
-}
-
-fn start(
-    machine: &Machine,
-    fittings: &Fittings,
-    backing: &Backing,
-    storage: &Storage,
-    out: virtax_vmm::vm::serial::Output,
-    state: Option<&virtax_vmm::proto::saved::State>,
-) -> (Vm, mpsc::UnboundedReceiver<Ending>) {
-    let (endings, ended) = mpsc::unbounded_channel();
-    let setup = Setup {
-        machine,
-        fittings,
-        memory: backing,
-        storage,
-        assets: None,
-        out,
-        endings,
-    };
-    let beginning = match state {
-        Some(state) => Beginning::Carry(state),
-        None => Beginning::Boot,
-    };
-    (
-        Vm::start(setup, beginning).expect("the machine starts"),
-        ended,
-    )
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM, qemu-storage-daemon and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_machine_saved_while_paused_carries_on_from_its_state() {
-    virtax_program::logs();
+    logs();
     let kernel = wanted("VIRTAX_TRY_KERNEL");
     let directory = tempfile::tempdir().unwrap();
     let disk = directory.path().join("root.ext4");
@@ -275,6 +123,7 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
         &disk,
         &virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
         2,
+        true,
     );
 
     let ledger = Arc::new(Mutex::new(Ledger::default()));
@@ -477,7 +326,7 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM, qemu-storage-daemon and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn what_is_typed_in_while_the_state_is_read_goes_in_only_after() {
-    virtax_program::logs();
+    logs();
     let kernel = wanted("VIRTAX_TRY_KERNEL");
     let directory = tempfile::tempdir().unwrap();
     let disk = directory.path().join("root.ext4");
@@ -490,6 +339,7 @@ async fn what_is_typed_in_while_the_state_is_read_goes_in_only_after() {
         &disk,
         &virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
         1,
+        true,
     );
     let stop = CancellationToken::new();
     let serving = {
@@ -587,7 +437,7 @@ async fn what_is_typed_in_while_the_state_is_read_goes_in_only_after() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root, KVM, and VIRTAX_TRY_KERNEL / VIRTAX_TRY_ROOT"]
 async fn an_edge_raised_while_the_state_is_read_is_in_the_state_taken() {
-    virtax_program::logs();
+    logs();
     let kernel = wanted("VIRTAX_TRY_KERNEL");
     let directory = tempfile::tempdir().unwrap();
     let disk = directory.path().join("root.ext4");
@@ -600,6 +450,7 @@ async fn an_edge_raised_while_the_state_is_read_is_in_the_state_taken() {
         &disk,
         &virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
         1,
+        true,
     );
     let stop = CancellationToken::new();
     let _serving = {
