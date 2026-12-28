@@ -10,6 +10,10 @@ mod tests;
 
 /// Private host-only configuration window outside the guest's device config.
 /// The server handling SET_CONFIG also starts and stops rings on this socket.
+/// A hint in the three reserved bytes at the end of the host's 60-byte
+/// block config. Never ask an unrecognised backend for an extended config:
+/// a short negative reply can strand a fixed-length frontend reader.
+pub const HINT: &[u8; 3] = b"MG1";
 pub const OFFSET: u32 = 0x200;
 pub const MAGIC: &[u8; 8] = b"MLGNDISK";
 pub const STATUS: usize = 24;

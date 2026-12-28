@@ -38,7 +38,7 @@ impl Disk {
             .map_err(|_| anyhow::anyhow!("invalid scratch response"))
     }
 
-    fn order(&self, op: u8) -> anyhow::Result<()> {
+    fn order(&self, op: u8, sent: &mut bool) -> anyhow::Result<()> {
         let mut frontend = lock(&self.frontend);
         let read = self.socket.read_timeout()?;
         let write = self.socket.write_timeout()?;
@@ -46,19 +46,34 @@ impl Disk {
         self.socket.set_read_timeout(limit)?;
         let result = (|| {
             self.socket.set_write_timeout(limit)?;
+            if matches!(op, 0 | MARK) {
+                // Use the same supported request as a normal attachment.
+                // Never request vendor bytes from an ordinary volume.
+                let (_, config) =
+                    frontend.get_config(0, 60, VhostUserConfigFlags::empty(), &[0; 60])?;
+                ensure!(
+                    config.get(57..) == Some(virtax_storage::vhost::scratch::HINT.as_slice()),
+                    "volume has no scratch layer"
+                );
+            }
             let before = Self::status(&mut frontend).context("cannot identify scratch volume")?;
             ensure!(
-                before[16] == if op == MARK { 0 } else { MARK },
+                before[16] == if matches!(op, 0 | MARK) { 0 } else { MARK },
                 "scratch volume is in the wrong state"
             );
             ensure!(
                 op == REWIND || before[17] == 0,
                 "scratch volume needs rewind"
             );
+            if op == 0 {
+                return Ok(());
+            }
             let generation = u64::from_le_bytes(before[8..16].try_into()?);
             let mut message = [0; STATUS + 1];
             message[0] = op;
             message[1..].copy_from_slice(&before);
+            // Until this call no storage transition can have taken place.
+            *sent = true;
             frontend.set_config(OFFSET, VhostUserConfigFlags::WRITABLE, &message)?;
             let after = Self::status(&mut frontend)?;
             let next = generation
@@ -81,19 +96,30 @@ impl Disk {
         })
     }
 
-    pub(super) fn mark(&self) -> anyhow::Result<()> {
-        self.order(MARK)
+    pub(super) fn probe(&self) -> anyhow::Result<()> {
+        self.order(0, &mut false)
+    }
+    pub(super) fn mark(&self, sent: &mut bool) -> anyhow::Result<()> {
+        self.order(MARK, sent)
     }
     pub(super) fn rewind(&self) -> anyhow::Result<()> {
-        self.order(REWIND)
+        self.order(REWIND, &mut false)
     }
     pub(super) fn unmark(&self) -> anyhow::Result<()> {
-        self.order(UNMARK)
+        self.order(UNMARK, &mut false)
     }
 }
 
 #[test]
 fn storage_confirms_the_three_orders_on_the_volume_socket() {
+    socket_check(false)
+}
+#[test]
+fn ordinary_disk_refuses_probe_and_remains_available() {
+    socket_check(true)
+}
+#[cfg(test)]
+fn socket_check(ordinary: bool) {
     use ::vhost::VhostBackend;
     use ::vhost::vhost_user::VhostUserProtocolFeatures;
     use std::sync::Arc;
@@ -130,19 +156,17 @@ fn storage_confirms_the_three_orders_on_the_volume_socket() {
     let thread = std::thread::spawn(move || {
         let watcher =
             vhost::Watcher::start(Arc::new(vhost::FileSystem(std::env::temp_dir())), 0).unwrap();
-        vhost::serve(
-            two,
-            shared,
-            [0; vhost::ID_BYTES],
-            1,
-            vhost::Around {
-                channel: &vhost::Channel::default(),
-                watcher: &watcher,
-                volume: "test",
-                mapped: &Arc::default(),
-            },
-        )
-        .unwrap();
+        let around = vhost::Around {
+            channel: &vhost::Channel::default(),
+            watcher: &watcher,
+            volume: "test",
+            mapped: &Arc::default(),
+        };
+        if ordinary {
+            vhost::serve(two, Arc::new(Zero), [0; vhost::ID_BYTES], 1, around).unwrap();
+        } else {
+            vhost::serve(two, shared, [0; vhost::ID_BYTES], 1, around).unwrap();
+        }
     });
     let mut frontend = Frontend::from_stream(one, 1);
     frontend.set_owner().unwrap();
@@ -153,8 +177,24 @@ fn storage_confirms_the_three_orders_on_the_volume_socket() {
             VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::REPLY_ACK,
         )
         .unwrap();
+    let mut query = frontend.clone();
     let client = Disk::new(frontend, watched);
-    client.mark().unwrap();
+    if ordinary {
+        assert!(client.probe().is_err());
+        let (_, payload) = query
+            .get_config(0, 60, VhostUserConfigFlags::empty(), &[0; 60])
+            .unwrap();
+        assert_eq!(payload[..8], 8u64.to_le_bytes());
+        drop(query);
+        drop(client);
+        thread.join().unwrap();
+        return;
+    }
+    drop(query);
+    client.probe().unwrap();
+    let mut sent = false;
+    client.mark(&mut sent).unwrap();
+    assert!(sent);
     disk.write(0, b"z").unwrap();
     client.rewind().unwrap();
     assert_eq!(disk.pages(), 0);
@@ -163,6 +203,10 @@ fn storage_confirms_the_three_orders_on_the_volume_socket() {
     let mut read = [0];
     disk.read(0, &mut read).unwrap();
     assert_eq!(&read, b"d");
+    assert!(client.probe().is_err());
+    sent = false;
+    assert!(client.mark(&mut sent).is_err());
+    assert!(!sent);
     drop(client);
     thread.join().unwrap();
 }

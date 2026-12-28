@@ -401,6 +401,9 @@ impl<B: Block> Device<B> {
         put(48, &MAX_DISCARD_SECTORS.to_le_bytes());
         put(52, &1u32.to_le_bytes());
         put(56, &[1]);
+        if self.disk.scratch().is_some() {
+            put(57, scratch::HINT);
+        }
         config
     }
 }

@@ -251,6 +251,9 @@ impl Vm {
             }
         }
         let module = self.lab_memory()?;
+        if let Some(disk) = &disk {
+            disk.probe()?;
+        }
         let before = module.region(&control, self.size)?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -272,8 +275,7 @@ impl Vm {
         let frozen = control.freeze(&before.region, &top)??;
         ensure!(frozen.chain.own == top, "wrong writable layer after freeze");
         if let Some(disk) = &disk {
-            *ordered = true;
-            disk.mark()?;
+            disk.mark(ordered)?;
         }
         // Exclude capture, hashing and freeze from the first run too.
         // Leave the pause clock available for rollback until thaw succeeds.

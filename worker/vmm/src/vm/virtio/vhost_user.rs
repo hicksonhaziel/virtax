@@ -112,6 +112,9 @@ impl Shown {
         let mut config = [0; CONFIG_SIZE];
         let length = payload.len().min(CONFIG_SIZE);
         config[..length].copy_from_slice(&payload[..length]);
+        // The last three bytes are reserved in virtio-blk. Any backend
+        // capability hint there belongs to the host alone.
+        config[57..].fill(0);
         config[NUM_QUEUES..NUM_QUEUES + 2].copy_from_slice(&self.queues.to_le_bytes());
         let mut bytes = self.bytes();
         let before = capacity(&bytes);
