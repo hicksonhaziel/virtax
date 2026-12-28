@@ -129,6 +129,13 @@ impl Reader {
         self.drain();
     }
 
+    /// The next job starts after the cut. Stop has no result, so there
+    /// may be no next cut to label its trailing output before finish().
+    pub fn job_boundary(&mut self, completed: u32) {
+        self.cut(completed);
+        self.run = Some(completed + 1);
+    }
+
     fn drain(&mut self) {
         assert!(self.take("\n").is_none());
         if !self.pending.is_empty() {
@@ -149,6 +156,17 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_output_belongs_to_the_next_sequence() {
+        let mut reader = Reader::default();
+        reader.feed(b"TOUCHED seq=95 pages=0\n");
+        reader.job_boundary(95);
+        reader.feed(b"TOUCHED seq=96 pages=0\n");
+        reader.finish();
+        assert_eq!(reader.kernel, 2);
+        assert_eq!(reader.run, Some(96));
+    }
 
     const REAL: &str = "[    3.898302] init (81) used greateBOTH 3325934478 2 71";
     const STACK: &str = "[    3.898302] init (81) used greatest stack depth: 14320 bytes left\n";

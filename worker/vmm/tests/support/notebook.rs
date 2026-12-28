@@ -81,7 +81,8 @@ pub fn exercise(
     let mut limit = 0;
     let mut mark = vm
         .mark_before(Fault::None, || {
-            console.cut(0);
+            console.collect();
+            console.reader.job_boundary(0);
             assert!(events.try_recv().is_err());
             limit = exchange(&mut peer, b'M')?;
             Ok(())
@@ -130,7 +131,8 @@ pub fn exercise(
                 } else {
                     assert_ne!(event, b'F', "fall event without latched fall")
                 }
-                console.cut(n);
+                console.collect();
+                console.reader.job_boundary(n);
                 if n == rounds + 1 {
                     assert!(fell && event == b'F', "expected a fall notification");
                     assert!(console.reader.panics >= 1, "missing panic text");
