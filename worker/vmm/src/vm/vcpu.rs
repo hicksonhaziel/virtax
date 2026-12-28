@@ -88,7 +88,7 @@ impl Gate {
         if state.fallen.is_none() {
             state.fallen = Some((ending.clone(), source));
             if let Some(events) = self.events.get() {
-                super::notebook::signal(events, b'F');
+                super::notebook::signal(events, super::notebook::Kind::Fall);
             }
         }
         state.wanted = Wanted::Pause;

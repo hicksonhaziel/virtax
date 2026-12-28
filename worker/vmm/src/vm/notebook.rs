@@ -15,9 +15,17 @@ use super::{How, Setup, Vm, arch, bus, vcpu::Wanted};
 
 pub(super) type Sender = SyncSender<Event>;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Kind {
+    Mark,
+    Result,
+    Invalid,
+    Fall,
+}
+
 #[derive(Debug)]
 pub struct Event {
-    pub byte: u8,
+    pub kind: Kind,
     source: ThreadId,
 }
 impl Event {
@@ -30,11 +38,11 @@ impl Event {
     }
 }
 
-pub(super) fn signal(sender: &Sender, byte: u8) {
+pub(super) fn signal(sender: &Sender, kind: Kind) {
     // The queue holds more than one event so a duplicate remains visible
     // even when a guest floods the port. Fall state is also latched by Gate.
     let _ = sender.try_send(Event {
-        byte,
+        kind,
         source: thread::current().id(),
     });
 }
@@ -47,8 +55,9 @@ impl bus::Device for Bell {
         signal(
             &self.0,
             match data {
-                [byte] => *byte,
-                _ => 0,
+                b"M" => Kind::Mark,
+                b"B" => Kind::Result,
+                _ => Kind::Invalid,
             },
         );
     }
@@ -121,6 +130,25 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+    #[test]
+    fn only_the_gate_can_signal_a_fall() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut port = Bell(tx.clone());
+        for byte in 0..=u8::MAX {
+            port.write(0, &[byte]);
+            let expected = match byte {
+                b'M' => Kind::Mark,
+                b'B' => Kind::Result,
+                _ => Kind::Invalid,
+            };
+            assert_eq!(rx.try_recv().unwrap().kind, expected);
+        }
+        port.write(0, b"BB");
+        assert_eq!(rx.try_recv().unwrap().kind, Kind::Invalid);
+        signal(&tx, Kind::Fall);
+        assert_eq!(rx.try_recv().unwrap().kind, Kind::Fall);
+    }
+
     #[test]
     fn notebook_is_in_neither_ram_nor_the_pci_windows() {
         for size in [512 << 20, 4 << 30, 64 << 30] {

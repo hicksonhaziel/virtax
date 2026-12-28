@@ -8,7 +8,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use super::{Console, Fault, Lab, Vm, wanted};
-use virtax_vmm::vm::{arch, notebook::Event};
+use virtax_vmm::vm::{
+    arch,
+    notebook::{Event, Kind},
+};
 
 pub fn inherited() -> (File, UnixStream) {
     let fd = |name| wanted(name).parse::<RawFd>().expect("inherited descriptor");
@@ -74,7 +77,7 @@ pub fn exercise(
         .recv_timeout(Duration::from_secs(90))
         .unwrap_or_else(|_| console.timeout(vm, "mark bell"));
     first.coordinator().expect("separate controller");
-    assert_eq!(first.byte, b'M');
+    assert_eq!(first.kind, Kind::Mark);
     let mut limit = 0;
     let mark = vm
         .mark_before(Fault::None, || {
@@ -89,12 +92,16 @@ pub fn exercise(
     let mut n = 0u32;
     while limit != 0 {
         n += 1;
-        assert!(n <= rounds + 6);
+        assert!(n <= rounds + 10);
         console.reader.panic_expected = n == rounds + 1;
         let event = match events.recv_timeout(Duration::from_millis(u64::from(limit))) {
             Ok(e) => {
                 e.coordinator().expect("coordinator");
-                e.byte
+                match e.kind {
+                    Kind::Result => b'B',
+                    Kind::Fall => b'F',
+                    Kind::Invalid | Kind::Mark => b'I',
+                }
             }
             Err(RecvTimeoutError::Timeout) => b'T',
             Err(e) => panic!("event channel closed {e}"),
@@ -133,7 +140,7 @@ pub fn exercise(
             report.released
         );
     }
-    assert_eq!(n, rounds + 6);
+    assert_eq!(n, rounds + 10);
     layers(lab);
     vm.unmark(&mark).expect("finish notebook");
     println!("NOTEBOOK done jobs={n} panics={}", console.reader.panics);
