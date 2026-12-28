@@ -1,0 +1,120 @@
+use super::super::prove::check_held;
+use super::*;
+use virtax_machine::Bytes as Size;
+
+fn pages(first: u64, n: u64) -> Pages {
+    Pages {
+        from: Size(first * PAGE),
+        size: Size(n * PAGE),
+    }
+}
+
+#[test]
+fn high_frequent_pages_beat_low_intermittent_pages() {
+    let mut h = History::default();
+    for _ in 0..2 {
+        h.select(&[pages(512, 64)], 1024).unwrap();
+    }
+    for _ in 0..3 {
+        h.select(&[pages(0, 100), pages(512, 64)], 1024).unwrap();
+    }
+    assert_eq!(h.limit, 64);
+    assert_eq!(h.hot.len(), 63);
+    assert!(h.hot.iter().all(|&at| at >= 512 * PAGE));
+}
+
+#[test]
+fn learning_does_not_drop_the_entire_set() {
+    let mut h = History::default();
+    let mut dropped = std::collections::BTreeSet::new();
+    for n in 1..=131 {
+        h.select(&[pages(0, 2600)], 131072).unwrap();
+        if n >= 3 {
+            assert_eq!(h.limit, 4096);
+            assert!((2559..2600).contains(&h.hot.len()));
+            dropped.extend((0..2600).filter(|i| h.hot.binary_search(&(i * PAGE)).is_err()));
+        }
+    }
+    assert_eq!(dropped.len(), 2600);
+}
+
+#[test]
+fn hot_faults_must_be_visible_before_resume() {
+    let size = 256 * 4096;
+    let g = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size)]).unwrap();
+    let mut h = History {
+        policy: Policy::Hot,
+        ..History::default()
+    };
+    let mut reference = vec![0; size];
+    for (n, page) in reference.chunks_mut(4096).enumerate() {
+        page.fill(n as u8);
+    }
+    let ranges = [pages(0, 12)];
+    let release = |first: u64, n: u64| {
+        let i = first as usize * 4096;
+        g.write_slice(
+            &reference[i..i + n as usize * 4096],
+            GuestAddress(first * PAGE),
+        )?;
+        Ok(n)
+    };
+    for _ in 0..4 {
+        g.write_slice(&[0xff; 12 * 4096], GuestAddress(0)).unwrap();
+        let count = h.reset(&g, &reference, &ranges, true, release).unwrap();
+        assert_eq!(count + h.hot.len() as u64, 12);
+        let mut read = vec![0; 12 * 4096];
+        g.read_slice(&mut read, GuestAddress(0)).unwrap();
+        assert_eq!(read, reference[..read.len()]);
+    }
+    assert_eq!(h.hot.len(), 11);
+    let held: Vec<_> = h.hot.iter().map(|at| pages(at / PAGE, 1)).collect();
+    let check = |hot: &[u64], runs: &[Pages]| check_held(&g, &reference, runs, hot, &[], false);
+    check(&h.hot, &held).unwrap();
+    let at = h.hot[1];
+    let addr = GuestAddress(at);
+    let i = at as usize;
+    for (case, data) in [
+        ("2 skipped copy", vec![0xff; 4096]),
+        ("3 neighbour", reference[i + 4096..i + 8192].to_vec()),
+        (
+            "9 half page table",
+            [reference[i..i + 2048].to_vec(), vec![0x80; 2048]].concat(),
+        ),
+    ] {
+        g.write_slice(&data, addr).unwrap();
+        let err = check(&h.hot, &held).unwrap_err();
+        println!("caught {case}: {err}");
+        g.write_slice(&reference[i..i + 4096], addr).unwrap();
+    }
+    // A late reference can agree with its own bytes. Compare to an
+    // independent digest made before the first write, as the full proof does.
+    use sha2::{Digest, Sha256};
+    let mark = Sha256::digest(&reference);
+    g.write_slice(&reference, GuestAddress(0)).unwrap();
+    g.write_slice(&[0xaa; 12 * 4096], GuestAddress(0)).unwrap();
+    let mut late = vec![0; size];
+    g.read_slice(&mut late, GuestAddress(0)).unwrap();
+    h.reset(&g, &late, &ranges, true, release).unwrap();
+    let mut actual = vec![0; size];
+    g.read_slice(&mut actual, GuestAddress(0)).unwrap();
+    assert_ne!(mark, Sha256::digest(&actual));
+    println!("caught 4 late reference");
+    g.write_slice(&reference, GuestAddress(0)).unwrap();
+    let held: Vec<_> = h.hot.iter().map(|at| pages(at / PAGE, 1)).collect();
+    check(&h.hot, &held).unwrap();
+    println!(
+        "caught 5 evicted but private: {}",
+        check(&h.hot[1..], &held).unwrap_err()
+    );
+    let mut stray = held.clone();
+    stray.push(pages(38, 1));
+    println!("caught 6 unlisted: {}", check(&h.hot, &stray).unwrap_err());
+    println!(
+        "caught 8: {}",
+        h.reset(&g, &reference, &ranges, false, release)
+            .unwrap_err()
+    );
+    h.limit = h.hot.len() - 1;
+    println!("caught 10: {}", h.validate().unwrap_err());
+}

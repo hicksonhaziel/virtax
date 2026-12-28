@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use virtax_vmm::vm::rewind::Trial;
+use virtax_vmm::vm::rewind::Policy;
 
 use super::{Console, VOLUME, Vm, wanted};
 use sha2::{Digest, Sha256};
@@ -240,7 +240,7 @@ impl Lab {
             return;
         }
         let before = self.backing.counters();
-        let mark = vm.mark().expect("mark scratch root");
+        let mut mark = vm.mark().expect("mark scratch root");
         console.reader.mark();
         let counters = *self.witness.baseline.get().expect("mark confirmed");
         assert_eq!(self.backing.counters(), counters);
@@ -260,7 +260,11 @@ impl Lab {
             "disk-all" | "disk-hot" => (50, 0),
             _ => unreachable!(),
         };
-        let mut trial = (case == "disk-hot").then(|| Trial::new(true));
+        mark.set_policy(if case == "disk-hot" {
+            Policy::Hot
+        } else {
+            Policy::All
+        });
         let mut common: Option<BTreeSet<u64>> = None;
         for n in 1..=rounds + extra {
             let (op, answer) = if n <= rounds {
@@ -315,11 +319,9 @@ impl Lab {
                 );
             }
             let started = Instant::now();
-            let report = match trial.as_mut() {
-                Some(t) => vm.rewind_trial(&mark, full, t),
-                None => vm.rewind_checked(&mark, super::Fault::None, full),
-            }
-            .expect("restore disk and RAM");
+            let report = vm
+                .rewind_checked(&mark, super::Fault::None, full)
+                .expect("restore disk and RAM");
             let rewind_us = started.elapsed().as_micros();
             if full {
                 assert_eq!(report.digest, mark.digest);
@@ -334,7 +336,11 @@ impl Lab {
             assert_eq!(self.backing.counters(), counters);
             assert_eq!(vm.fallen(), None);
             let verified_us = started.elapsed().as_micros();
-            let kept = trial.as_ref().map_or(0, Trial::retained);
+            let kept = report.retained;
+            println!(
+                "MEMORY run={n} kept={kept} limit={} calls={}",
+                report.limit, report.calls
+            );
             let generation = u64::from_le_bytes(
                 self.scratch.status()[8..16]
                     .try_into()

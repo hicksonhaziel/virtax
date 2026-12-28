@@ -1,7 +1,7 @@
 //! An in-place rewind for the fixed-size lab with read-only or scratch storage.
 //! Only opt-in builds expose rewind orders.
 use std::fmt::Write;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use anyhow::{Context, ensure};
@@ -14,11 +14,9 @@ use super::{Backing, Taken, Vm, arch, lock, memory::Giver, saved, vcpu::Paused};
 
 mod disk;
 pub use disk::Disk;
+mod hot;
 mod prove;
-#[cfg(feature = "testing")]
-mod trial;
-#[cfg(feature = "testing")]
-pub use trial::Trial;
+pub use hot::Policy;
 
 const PAGE: u64 = 4096;
 
@@ -63,6 +61,7 @@ impl Module {
 }
 
 pub struct Mark {
+    history: Mutex<hot::History>,
     owner: Weak<VmFd>,
     control: Control,
     region: RegionName,
@@ -78,6 +77,13 @@ pub struct Mark {
 }
 
 impl Mark {
+    /// Use one release policy for this mark. Reset any previous training.
+    pub fn set_policy(&mut self, policy: Policy) {
+        let mut history = lock(&self.history);
+        *history = hot::History::default();
+        history.policy = policy;
+    }
+
     /// The lab guest publishes its completed work in this aligned word.
     #[cfg(feature = "testing")]
     pub fn watch(&mut self, gpa: u64) -> anyhow::Result<u64> {
@@ -101,6 +107,9 @@ impl Mark {
 pub struct Report {
     pub steps: Taken,
     pub released: u64,
+    pub retained: usize,
+    pub limit: usize,
+    pub calls: usize,
     #[cfg(feature = "testing")]
     pub progress: Option<u64>,
     pub digest: String,
@@ -297,6 +306,7 @@ impl Vm {
             .map_err(|lost| anyhow::anyhow!("lost devices: {lost:?}"))?;
         let time = lock(&self.still).take().context("no saved clock")?;
         let mark = Mark {
+            history: Mutex::default(),
             owner: Arc::downgrade(&self.vm),
             control,
             region: before.region,
@@ -420,24 +430,7 @@ impl Vm {
         fault: Fault,
         full: bool,
     ) -> anyhow::Result<Report> {
-        self.restore_mark(
-            mark,
-            fault,
-            full,
-            |_| Ok(()),
-            #[cfg(feature = "testing")]
-            None,
-        )
-    }
-
-    #[cfg(feature = "testing")]
-    pub fn rewind_trial(
-        &mut self,
-        mark: &Mark,
-        full: bool,
-        trial: &mut Trial,
-    ) -> anyhow::Result<Report> {
-        self.restore_mark(mark, Fault::None, full, |_| Ok(()), Some(trial))
+        self.restore_mark(mark, fault, full, |_| Ok(()))
     }
 
     /// The host can consume the previous record and publish its successor
@@ -448,14 +441,7 @@ impl Vm {
         full: bool,
         publish: impl FnOnce(bool) -> anyhow::Result<()>,
     ) -> anyhow::Result<Report> {
-        self.restore_mark(
-            mark,
-            Fault::None,
-            full,
-            publish,
-            #[cfg(feature = "testing")]
-            None,
-        )
+        self.restore_mark(mark, Fault::None, full, publish)
     }
 
     fn restore_mark(
@@ -464,7 +450,6 @@ impl Vm {
         fault: Fault,
         full: bool,
         publish: impl FnOnce(bool) -> anyhow::Result<()>,
-        #[cfg(feature = "testing")] mut trial: Option<&mut Trial>,
     ) -> anyhow::Result<Report> {
         ensure!(
             self.lab_memory()?.active && mark.owner.ptr_eq(&Arc::downgrade(&self.vm)),
@@ -510,6 +495,8 @@ impl Vm {
                 .release(first, count)
                 .context("cannot release guest memory")
         };
+        let mut history = lock(&mark.history);
+        history.calls = 1;
         let released = match fault {
             Fault::Page => {
                 let runs = mark.control.holds(&mark.top)??;
@@ -546,11 +533,11 @@ impl Vm {
                 release(1, u64::MAX)?
             }
             Fault::Release => release(1, u64::MAX)?,
-            #[cfg(feature = "testing")]
-            _ if trial.is_some() => trial
-                .as_mut()
-                .context("trial")?
-                .reset(self, mark, release)?,
+            _ if history.policy != Policy::All => {
+                let runs = mark.control.holds(&mark.top)??;
+                let quiet = lock(&self.root).quiet();
+                history.reset(&self.maker.guest, &mark.bytes, &runs, quiet, release)?
+            }
             _ => release(0, pages)?,
         };
         step("release");
@@ -564,10 +551,7 @@ impl Vm {
         } else {
             String::new()
         };
-        #[cfg(feature = "testing")]
-        let hot = trial.as_deref().map_or(&[][..], Trial::hot);
-        #[cfg(not(feature = "testing"))]
-        let hot: &[u64] = &[];
+        let hot = &history.hot;
         if hot.is_empty() {
             ensure!(
                 mark.control.holds(&mark.top)??.is_empty(),
@@ -606,6 +590,8 @@ impl Vm {
             prove::ram(self, mark, "processor restore")?;
         }
         step("check");
+        let (retained, limit, calls) = (hot.len(), history.limit, history.calls);
+        drop(history);
         publish(fell)?;
         if fault != Fault::Still {
             *lock(&self.still) = None;
@@ -620,6 +606,9 @@ impl Vm {
         Ok(Report {
             steps,
             released,
+            retained,
+            limit,
+            calls,
             #[cfg(feature = "testing")]
             progress,
             digest,

@@ -76,14 +76,31 @@ pub(super) fn processor(cpu: &VcpuFd, state: &saved::Processor) -> anyhow::Resul
 /// KVM takes a writable reference when it restores an enabled pvclock
 /// address. That can create a private page without changing a byte.
 pub(super) fn ownership(vm: &Vm, mark: &Mark, hot: &[u64], clocks: bool) -> anyhow::Result<()> {
+    check_held(
+        &vm.maker.guest,
+        &mark.bytes,
+        &mark.control.holds(&mark.top)??,
+        hot,
+        &mark.state.processors,
+        clocks,
+    )
+}
+
+pub(super) fn check_held(
+    guest: &vm_memory::GuestMemoryMmap,
+    reference: &[u8],
+    held: &[virtax_host_module::Pages],
+    hot: &[u64],
+    processors: &[saved::Processor],
+    clocks: bool,
+) -> anyhow::Result<()> {
     use super::PAGE;
-    let held = mark.control.holds(&mark.top)??;
     if held.is_empty() && hot.is_empty() {
         return Ok(());
     }
     let mut allowed = std::collections::BTreeSet::new();
     let mut wall = std::collections::BTreeSet::new();
-    for m in mark.state.processors.iter().flat_map(|cpu| &cpu.msrs) {
+    for m in processors.iter().flat_map(|cpu| &cpu.msrs) {
         match m.index {
             0x12 | 0x4b56_4d01 if m.data & 1 != 0 => {
                 allowed.insert((m.data & !1) / PAGE);
@@ -94,7 +111,7 @@ pub(super) fn ownership(vm: &Vm, mark: &Mark, hot: &[u64], clocks: bool) -> anyh
             _ => {}
         }
     }
-    let ram = arch::ram(vm.size);
+    let ram = arch::ram(reference.len() as u64);
     let mut retained = 0;
     for run in held {
         for offset in (run.from.0..run.from.0 + run.size.0).step_by(4096) {
@@ -105,12 +122,11 @@ pub(super) fn ownership(vm: &Vm, mark: &Mark, hot: &[u64], clocks: bool) -> anyh
             let gpa = part.at + (offset - part.offset);
             let page = gpa / PAGE;
             let start = usize::try_from(offset)?;
-            let want = mark
-                .bytes
+            let want = reference
                 .get(start..start + 4096)
                 .context("no marked page")?;
             let mut actual = [0; 4096];
-            vm.maker.guest.read_slice(&mut actual, GuestAddress(gpa))?;
+            guest.read_slice(&mut actual, GuestAddress(gpa))?;
             let kept = hot.binary_search(&offset).is_ok();
             retained += usize::from(kept);
             let kind = if kept {

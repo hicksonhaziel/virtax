@@ -24,7 +24,12 @@ use virtax_machine::{Bytes, VolumeName};
 use virtax_storage::storage_server::StorageServer;
 use virtax_vmm::fitting::{self, Fittings};
 use virtax_vmm::storage::Storage;
-use virtax_vmm::vm::{Backing, Vm, rewind::Fault, serial, vcpu::Paused};
+use virtax_vmm::vm::{
+    Backing, Vm,
+    rewind::{Fault, Policy},
+    serial,
+    vcpu::Paused,
+};
 
 const RAM: u64 = 256 << 20;
 const PAGE: u64 = 4096;
@@ -261,12 +266,19 @@ async fn boot(case: &str) {
             | "fall"
             | "capture"
     );
-    let size = if loaded || scratch.is_some() {
+    let curve = case == "notebook" && std::env::var_os("MULLIGAN_CURVE").is_some();
+    let size = if curve {
+        768 << 20
+    } else if loaded || scratch.is_some() {
         512 << 20
     } else {
         RAM
     };
-    let count = if matches!(case, "two" | "fall") { 2 } else { 1 };
+    let count = if matches!(case, "two" | "fall" | "notebook") {
+        2
+    } else {
+        1
+    };
     let lab = Lab::new(size);
     if case == "rpc" {
         orders(storage, directory.path(), stop.clone(), &lab).await;
@@ -290,7 +302,8 @@ async fn boot(case: &str) {
                     "ro"
                 },
                 match case {
-                    "notebook" => "reboot=k",
+                    "notebook" if curve => "reboot=k mulligan.paired=1 mulligan.curve=1",
+                    "notebook" => "reboot=k mulligan.paired=1",
                     "disk-unfrozen" => "mulligan.unfrozen=1",
                     "triple" => "reboot=t",
                     "reboot" | "panic" | "end" => "reboot=k",
@@ -554,7 +567,8 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
         "speed-all" | "speed-runs" | "speed-hot" => (Fault::None, 120),
         "load" | "wide" => (Fault::None, 1000),
         "sample" => (Fault::None, 10),
-        "short" | "two" => (Fault::None, 10),
+        "short" => (Fault::None, 10),
+        "two" => (Fault::None, 100),
         "queue" => (Fault::Queue, 1),
         "held" => (Fault::Held, 1),
         "serial" => (Fault::Serial, 1),
@@ -564,8 +578,6 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
         _ => panic!("unrecognised case {case}"),
     };
     let speed = case.starts_with("speed-");
-    let mut trial = matches!(case, "speed-runs" | "speed-hot")
-        .then(|| virtax_vmm::vm::rewind::Trial::new(case == "speed-hot"));
     let mut seed =
         std::env::var("VIRTAX_TRY_SEED").map_or(0x51ed270b_u32, |s| s.parse().expect("seed"));
     assert_ne!(seed, 0);
@@ -573,6 +585,11 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
     assert_eq!(vm.type_in(b"w"), 1);
     console.line(vm, "BUSY ").await;
     let mut mark = vm.mark().expect("mark under load");
+    mark.set_policy(match case {
+        "two" | "wide" | "speed-hot" => Policy::Hot,
+        "speed-runs" => Policy::Runs,
+        _ => Policy::All,
+    });
     console.reader.mark();
     let mut marked_forks = 0;
     let mut crossed = 0;
@@ -598,11 +615,7 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
             console.cut(n);
             panic!("guest fell before rewind {n}: {event:?}");
         }
-        let result = if let Some(t) = &mut trial {
-            vm.rewind_trial(&mark, full, t)
-        } else {
-            vm.rewind_checked(&mark, fault, full)
-        };
+        let result = vm.rewind_checked(&mark, fault, full);
         let report = result.unwrap_or_else(|e| {
             assert!(vm.is_parked());
             panic!("REFUSED {case} run={n} parked=true: {e:#}");
@@ -614,8 +627,8 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
         console.cut(n);
         challenge(vm, console, seed).await;
         let answered_us = started.elapsed().as_micros();
-        if speed {
-            let (calls, kept) = trial.as_ref().map_or((1, 0), |t| (t.calls, t.retained()));
+        if speed || case == "two" || wide {
+            let (calls, kept) = (report.calls, report.retained);
             println!(
                 "SPEED run={n} kept={kept} calls={calls} rewind_us={rewind_us} answered_us={answered_us} steps_us={:?}",
                 report.steps
@@ -671,13 +684,16 @@ async fn survival(
         println!("RECOVERED failed mark resumed and a new mark was possible");
         return;
     }
-    let mark = vm
+    let mut mark = vm
         .mark_with(if case == "end" {
             Fault::Port
         } else {
             Fault::None
         })
         .expect("mark idle machine");
+    if case == "fall" {
+        mark.set_policy(Policy::Hot);
+    }
     let command = match case {
         "panic" => b"c",
         "power" | "end" | "fall" => b"p",
@@ -735,8 +751,8 @@ async fn survival(
             assert_eq!(console.reader.panics, n as usize);
         }
         println!(
-            "SURVIVED case={case} run={n} event={:?} source={} pages={} hash={}",
-            event.0, event.1, report.released, report.digest
+            "SURVIVED case={case} run={n} event={:?} source={} pages={} hash={} kept={}",
+            event.0, event.1, report.released, report.digest, report.retained
         );
     }
     vm.unmark(&mark).expect("unmark after shutdown");

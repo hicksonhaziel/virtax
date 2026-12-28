@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Console, Fault, Lab, Vm, wanted};
 use virtax_vmm::vm::{
@@ -33,7 +33,7 @@ fn exchange(peer: &mut UnixStream, signal: u8) -> anyhow::Result<u32> {
     let mut bytes = [0; 4];
     peer.read_exact(&mut bytes)?;
     let ms = u32::from_le_bytes(bytes);
-    anyhow::ensure!(ms <= 60000, "unbounded guest job");
+    anyhow::ensure!(ms <= 120000, "unbounded guest job");
     Ok(ms)
 }
 
@@ -79,7 +79,7 @@ pub fn exercise(
     first.coordinator().expect("separate controller");
     assert_eq!(first.kind, Kind::Mark);
     let mut limit = 0;
-    let mark = vm
+    let mut mark = vm
         .mark_before(Fault::None, || {
             console.cut(0);
             assert!(events.try_recv().is_err());
@@ -87,6 +87,15 @@ pub fn exercise(
             Ok(())
         })
         .expect("mark at guest request");
+    use virtax_vmm::vm::rewind::Policy;
+    let policy = match wanted("MULLIGAN_POLICY").as_str() {
+        "all" => Policy::All,
+        "runs" => Policy::Runs,
+        "hot" => Policy::Hot,
+        _ => panic!("unknown policy"),
+    };
+    mark.set_policy(policy);
+    println!("POLICY {policy:?} cpus=2");
     println!("NOTEBOOK mark={} ms={limit}", mark.digest);
     layers(lab);
     let mut n = 0u32;
@@ -108,6 +117,7 @@ pub fn exercise(
         };
         let full = n == 1 || n.is_multiple_of(100) || n >= rounds;
         let mut delivered = event;
+        let started = Instant::now();
         let report = vm
             .rewind_before(&mark, full, |fell| {
                 // Complete pending I/O before examining the queue. Even an
@@ -135,9 +145,19 @@ pub fn exercise(
             assert_eq!(report.digest, mark.digest);
         }
         println!(
-            "BOUNDARY job={n} event={} full={full} released={} next_ms={limit}",
+            "BOUNDARY job={n} event={} full={full} released={} next_ms={limit} kept={} limit={} calls={} rewind_us={} release_us={}",
             char::from(delivered),
-            report.released
+            report.released,
+            report.retained,
+            report.limit,
+            report.calls,
+            started.elapsed().as_micros(),
+            report
+                .steps
+                .iter()
+                .find(|(name, _)| name == "release")
+                .expect("release timing present")
+                .1
         );
     }
     assert_eq!(n, rounds + 10);
