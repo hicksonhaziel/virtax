@@ -58,8 +58,19 @@ impl Reader {
             assert!(self.panic_expected, "unexpected panic: {line}");
             self.panics += 1;
         }
+        // PostgreSQL also emits WARNING. A kernel line starts with uptime.
+        let kernel = line
+            .strip_prefix('[')
+            .and_then(|s| s.split_once(']'))
+            .is_some_and(|(stamp, _)| {
+                stamp.trim().split_once('.').is_some_and(|(s, us)| {
+                    [s, us]
+                        .iter()
+                        .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                })
+            });
         assert!(
-            !line.contains("WARNING:")
+            !(kernel && line.contains("WARNING:"))
                 && !line.contains("BUG:")
                 && !line.contains("detected stalls")
                 && !line.contains("soft lockup")
@@ -207,13 +218,7 @@ mod tests {
 
     #[test]
     fn errors_in_fragments_and_after_a_cut_are_fatal() {
-        for error in [
-            "Kernel panic",
-            "COUNTER ERROR",
-            "WARNING:",
-            "BUG:",
-            "detected stalls",
-        ] {
+        for error in ["Kernel panic", "COUNTER ERROR", "BUG:", "detected stalls"] {
             for before in [false, true] {
                 assert!(
                     std::panic::catch_unwind(|| {
@@ -228,6 +233,27 @@ mod tests {
                     .is_err()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn only_a_kernel_warning_stops_the_guest() {
+        let mut reader = Reader::default();
+        reader.feed(b"2026-12-28 UTC [12] WARNING:  database\nWARNING:  client\n");
+        reader.cut(1);
+        for line in [
+            "[    1.230000] WARNING: CPU: 0",
+            "[123456.123456] x: WARNING:\n",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut r = Reader::default();
+                    r.cut(2);
+                    r.feed(line.as_bytes());
+                    r.finish();
+                })
+                .is_err()
+            );
         }
     }
 
