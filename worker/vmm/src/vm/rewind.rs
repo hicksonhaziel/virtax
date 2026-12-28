@@ -1,4 +1,4 @@
-//! An in-place rewind for the single-processor, read-only disk lab.
+//! An in-place rewind for the fixed-size, read-only disk lab.
 //! Only opt-in builds expose rewind orders.
 use std::fmt::Write;
 use std::sync::{Arc, Weak};
@@ -114,8 +114,11 @@ impl Vm {
 
     fn lab_memory(&self) -> anyhow::Result<&Module> {
         ensure!(
-            self.kernel && self.room.cpus == 1 && self.room.memory == 0,
-            "need one fixed CPU and fixed RAM"
+            self.kernel
+                && (1..=2).contains(&self.room.cpus)
+                && self.processors.present().iter().all(|p| *p)
+                && self.room.memory == 0,
+            "need one or two fixed CPUs and fixed RAM"
         );
         self.module
             .as_ref()
@@ -421,11 +424,14 @@ impl Vm {
         self.devices(mark, fault)?;
         prove::devices(self, &mark.state)?;
         step("devices");
-        self.with_vcpus(|_, cpus| {
-            arch::rewind::processor(cpus[0], &mark.state.processors[0], fault)
-        })?;
+        self.processors.restore(&mark.state.processors, fault)?;
         step("processor");
-        self.with_vcpus(|_, cpus| prove::processor(cpus[0], &mark.state.processors[0]))?;
+        self.with_vcpus(|_, cpus| {
+            for (i, (cpu, saved)) in cpus.iter().zip(&mark.state.processors).enumerate() {
+                prove::processor(cpu, saved).with_context(|| format!("checking processor {i}"))?;
+            }
+            Ok(())
+        })?;
         if full {
             prove::ram(self, mark, "processor restore")?;
         }

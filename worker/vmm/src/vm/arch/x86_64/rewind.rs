@@ -69,9 +69,8 @@ pub(crate) fn clocks(
     stale: Option<Still>,
     fault: Fault,
 ) -> anyhow::Result<()> {
-    let [cpu] = vcpus else {
-        anyhow::bail!("rewind requires one processor")
-    };
+    ensure!(vcpus.len() == mark.processors.len(), "clock count changed");
+    let cpu = vcpus.first().context("no processors")?;
     let khz = cpu.get_tsc_khz()?;
     let mut target = still(vm, vcpus)?;
     ensure!(
@@ -82,10 +81,17 @@ pub(crate) fn clocks(
     // elapsed ticks from that offset, even on the second rewind.
     target.clock = mark.clock;
     let held = &mark.processors[0];
-    target.processors[0].tsc = held.tsc;
-    target.processors[0].deadline = held.deadline;
-    if fault == Fault::Offset {
-        target.processors[0].offset = held.offset;
+    let base = target.processors[0].offset;
+    for (live, saved) in target.processors.iter_mut().zip(&mark.processors) {
+        live.tsc = saved.tsc;
+        live.deadline = saved.deadline;
+        // Retain the current base but undo any guest changes to relative
+        // offsets (e.g. TSC_ADJUST on just the second processor).
+        live.offset = if fault == Fault::Offset {
+            saved.offset
+        } else {
+            base.wrapping_add(saved.offset.wrapping_sub(held.offset))
+        };
     }
     let start = Instant::now();
     run_on(vm, vcpus, &target)?;
@@ -106,6 +112,20 @@ pub(crate) fn clocks(
         "TSC outside host interval: mark={} now={now} span={ticks}",
         held.tsc
     );
+    let armed = still(vm, vcpus)?;
+    let delta = armed.processors[0].offset.wrapping_sub(held.offset);
+    for (i, (actual, saved)) in armed.processors.iter().zip(&mark.processors).enumerate() {
+        ensure!(
+            actual.offset.wrapping_sub(saved.offset) == delta,
+            "processor {i} TSC skew"
+        );
+        ensure!(
+            actual.deadline == saved.deadline,
+            "processor {i} deadline expected {} got {}",
+            saved.deadline,
+            actual.deadline
+        );
+    }
     ensure!(
         vm.get_clock()?.flags & KVM_CLOCK_TSC_STABLE != 0,
         "LACKING stable KVM clock after rewind"

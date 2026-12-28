@@ -19,7 +19,12 @@ pub enum Wanted {
     Stop,
 }
 
+#[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+type Job = Box<dyn FnOnce() + Send>;
+
 struct GateState {
+    #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+    jobs: Vec<Option<Job>>,
     #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
     marked: bool,
     #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
@@ -46,6 +51,8 @@ impl Gate {
     pub fn new(wanted: Wanted, present: Vec<bool>) -> Self {
         Self {
             state: Mutex::new(GateState {
+                #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+                jobs: (0..present.len()).map(|_| None).collect(),
                 #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
                 marked: false,
                 #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
@@ -124,6 +131,14 @@ impl Gate {
             || (state.wanted == Wanted::Run
                 && (state.throttled || !state.present.get(id).copied().unwrap_or(false)))
         {
+            #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+            if let Some(job) = state.jobs.get_mut(id).and_then(Option::take) {
+                // Still parked. Never hold the gate across a KVM ioctl.
+                drop(state);
+                job();
+                state = lock(&self.state);
+                continue;
+            }
             state = self
                 .changed
                 .wait(state)
@@ -384,6 +399,51 @@ impl Processors {
     pub(super) fn parked(&self) -> bool {
         let state = lock(&self.gate.state);
         state.wanted == Wanted::Pause && state.parked == self.running.len()
+    }
+
+    #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+    pub(super) fn restore(
+        &self,
+        cpus: &[crate::proto::saved::Processor],
+        fault: super::rewind::Fault,
+    ) -> anyhow::Result<()> {
+        let (done, results) = std::sync::mpsc::channel();
+        {
+            let mut state = lock(&self.gate.state);
+            anyhow::ensure!(
+                state.wanted == Wanted::Pause && state.parked == self.running.len(),
+                "processors not parked"
+            );
+            anyhow::ensure!(
+                cpus.len() == self.vcpus.len()
+                    && cpus.len() == state.jobs.len()
+                    && state.jobs.iter().all(Option::is_none),
+                "processor set changed"
+            );
+            for (i, (cell, saved)) in self.vcpus.iter().zip(cpus).enumerate() {
+                let cell = cell.clone();
+                let saved = saved.clone();
+                let done = done.clone();
+                state.jobs[i] = Some(Box::new(move || {
+                    let result = super::arch::rewind::processor(&lock(&cell), &saved, fault);
+                    let _ = done.send((i, result));
+                }));
+            }
+        }
+        self.gate.changed.notify_all();
+        drop(done);
+        // Collect every completion before reading any vCPU back.
+        let mut error = None;
+        for _ in cpus {
+            let (i, result) = results.recv_timeout(Duration::from_secs(5))?;
+            if let Err(e) = result {
+                error.get_or_insert_with(|| e.context(format!("restoring processor {i}")));
+            }
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn resume(&self) {
