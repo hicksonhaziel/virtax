@@ -227,10 +227,11 @@ async fn boot(case: &str) {
             | "end"
             | "rpc"
             | "two"
+            | "fall"
             | "capture"
     );
     let size = if loaded { 512 << 20 } else { RAM };
-    let count = if case == "two" { 2 } else { 1 };
+    let count = if matches!(case, "two" | "fall") { 2 } else { 1 };
     let lab = Lab::new(size);
     if case == "rpc" {
         orders(storage, directory.path(), stop.clone(), &lab).await;
@@ -282,7 +283,7 @@ async fn boot(case: &str) {
     assert_eq!(console.line("GUEST uname -r ").await, "6.18.66");
     if matches!(
         case,
-        "power" | "panic" | "triple" | "reboot" | "end" | "capture"
+        "power" | "panic" | "triple" | "reboot" | "end" | "fall" | "capture"
     ) {
         survival(&mut vm, &mut console, &mut ended, case).await;
     } else if loaded {
@@ -341,7 +342,8 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
         "still" => (Fault::Still, 1),
         "offset" => (Fault::Offset, 2),
         "register" => (Fault::Register, 1),
-        "wall" => (Fault::WallClock, 1),
+        "clock-byte" => (Fault::ClockByte, 1),
+        "wall" | "fast-wall" => (Fault::WallClock, 1),
         "tlb" => (Fault::Translations, 3),
         _ => panic!("unknown case {case}"),
     };
@@ -373,7 +375,11 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
         let result = if fault == Fault::None && case != "nohash" {
             vm.rewind(&mark)
         } else {
-            vm.rewind_checked(&mark, fault, case != "nohash")
+            vm.rewind_checked(
+                &mark,
+                fault,
+                !matches!(case, "nohash" | "fast-wall" | "clock-byte"),
+            )
         };
         let report = match result {
             Ok(report) => report,
@@ -539,7 +545,7 @@ async fn survival(
         .expect("mark idle machine");
     let command = match case {
         "panic" => b"c",
-        "power" | "end" => b"p",
+        "power" | "end" | "fall" => b"p",
         _ => b"r",
     };
     console.panic_expected = case == "panic";
@@ -558,9 +564,20 @@ async fn survival(
         })
         .await
         .expect("no guest shutdown");
+        if case == "fall" {
+            assert!(vm.unmark(&mark).is_err(), "unmarked a fallen VM");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !vm.is_parked() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both processors park without a rewind request");
+            println!("FALL run={n} parked=true unmark=refused");
+        }
         assert_eq!(
             event.0,
-            if case == "power" {
+            if matches!(case, "power" | "fall") {
                 Ending::PowerOff
             } else {
                 Ending::Reset

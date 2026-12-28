@@ -26,6 +26,8 @@ struct GateState {
     #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
     jobs: Vec<Option<Job>>,
     #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+    threads: Vec<libc::pthread_t>,
+    #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
     marked: bool,
     #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
     forward_ports: bool,
@@ -54,6 +56,8 @@ impl Gate {
                 #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
                 jobs: (0..present.len()).map(|_| None).collect(),
                 #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+                threads: Vec::new(),
+                #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
                 marked: false,
                 #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
                 forward_ports: false,
@@ -79,6 +83,12 @@ impl Gate {
         }
         state.fallen.get_or_insert_with(|| (ending.clone(), source));
         state.wanted = Wanted::Pause;
+        // Waking the condition variable alone misses a sibling in KVM_RUN.
+        for &thread in &state.threads {
+            // SAFETY: the gate excludes Stop, which precedes joining these
+            // threads. Processors::start installs the handler before spawning.
+            unsafe { libc::pthread_kill(thread, kick_signal()) };
+        }
         self.changed.notify_all();
         true
     }
@@ -273,6 +283,13 @@ impl Processors {
                 }
             }
         }
+        #[cfg(all(feature = "rewind", target_arch = "x86_64"))]
+        {
+            lock(&gate.state).threads = running
+                .iter()
+                .map(|cpu| cpu.thread.as_pthread_t())
+                .collect();
+        }
         Ok(Self {
             gate,
             running,
@@ -379,10 +396,14 @@ impl Processors {
     }
 
     #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
-    pub(super) fn watch_endings(&self, marked: bool, forward_ports: bool) {
+    pub(super) fn watch_endings(&self, marked: bool, forward_ports: bool) -> anyhow::Result<()> {
         let mut state = lock(&self.gate.state);
+        // Serialize revocation with fall. The last processor may still be
+        // settling an I/O operation, before parked becomes true.
+        anyhow::ensure!(state.fallen.is_none(), "cannot unmark a fallen machine");
         state.marked = marked;
         state.forward_ports = forward_ports;
+        Ok(())
     }
 
     #[cfg(all(feature = "rewind", target_arch = "x86_64"))]

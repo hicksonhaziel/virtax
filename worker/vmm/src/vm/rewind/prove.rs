@@ -73,6 +73,66 @@ pub(super) fn processor(cpu: &VcpuFd, state: &saved::Processor) -> anyhow::Resul
     Ok(())
 }
 
+/// KVM takes a writable reference when it restores an enabled pvclock
+/// address. That can create a private page without changing a byte.
+pub(super) fn ownership(vm: &Vm, mark: &Mark) -> anyhow::Result<()> {
+    use super::PAGE;
+    let held = mark.control.holds(&mark.top)??;
+    if held.is_empty() {
+        return Ok(());
+    }
+    let mut allowed = std::collections::BTreeSet::new();
+    let mut wall = std::collections::BTreeSet::new();
+    for m in mark.state.processors.iter().flat_map(|cpu| &cpu.msrs) {
+        match m.index {
+            0x12 | 0x4b56_4d01 if m.data & 1 != 0 => {
+                allowed.insert((m.data & !1) / PAGE);
+            }
+            0x11 | 0x4b56_4d00 => {
+                wall.insert(m.data / PAGE);
+            }
+            _ => {}
+        }
+    }
+    let ram = arch::ram(vm.size);
+    for run in held {
+        for offset in (run.from.0..run.from.0 + run.size.0).step_by(4096) {
+            let part = ram
+                .iter()
+                .find(|p| (p.offset..p.offset + p.size).contains(&offset))
+                .context("held offset outside RAM")?;
+            let gpa = part.at + (offset - part.offset);
+            let page = gpa / PAGE;
+            let start = usize::try_from(offset)?;
+            let want = mark
+                .bytes
+                .get(start..start + 4096)
+                .context("no marked page")?;
+            let mut actual = [0; 4096];
+            vm.maker.guest.read_slice(&mut actual, GuestAddress(gpa))?;
+            let kind = if wall.contains(&page) {
+                "wall clock (0x4b564d00)"
+            } else if allowed.contains(&page) {
+                "system time"
+            } else {
+                "unexpected"
+            };
+            if let Some(i) = want.iter().zip(&actual).position(|(a, b)| a != b) {
+                anyhow::bail!(
+                    "restore: {kind} page {page} offset {i:#x} expected {:#x}, read {:#x}, allowed {allowed:?}",
+                    want[i],
+                    actual[i]
+                );
+            }
+            ensure!(
+                allowed.contains(&page),
+                "restore: {kind} page {page} identical but private, allowed {allowed:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn ram(vm: &Vm, mark: &Mark, writer: &str) -> anyhow::Result<String> {
     let digest = vm.digest()?;
     if digest != mark.digest {

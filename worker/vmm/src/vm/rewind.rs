@@ -90,6 +90,8 @@ pub enum Fault {
     Offset,
     Register,
     WallClock,
+    #[cfg(feature = "testing")]
+    ClockByte,
     Translations,
     Adjust,
     Capture,
@@ -228,6 +230,12 @@ impl Vm {
         }
         let frozen = control.freeze(&before.region, &top)??;
         ensure!(frozen.chain.own == top, "wrong writable layer after freeze");
+        // Exclude capture, hashing and freeze from the first run too.
+        // Leave the pause clock available for rollback until thaw succeeds.
+        {
+            let still = lock(&self.still);
+            self.arm(still.as_ref().context("no saved clock")?, None, Fault::None)?;
+        }
         self.thaw()
             .map_err(|lost| anyhow::anyhow!("lost devices: {lost:?}"))?;
         let time = lock(&self.still).take().context("no saved clock")?;
@@ -242,7 +250,7 @@ impl Vm {
             bytes,
             taken_at: Instant::now(),
         };
-        self.processors.watch_endings(true, fault == Fault::Port);
+        self.processors.watch_endings(true, fault == Fault::Port)?;
         self.run();
         Ok(mark)
     }
@@ -261,9 +269,18 @@ impl Vm {
                 && module.region(&mark.control, self.size)?.own == mark.top,
             "stale mark"
         );
-        self.processors.watch_endings(false, false);
+        self.processors.watch_endings(false, false)?;
         self.module.as_mut().context("no memory")?.active = false;
         Ok(())
+    }
+
+    fn arm(
+        &self,
+        time: &arch::Still,
+        stale: Option<arch::Still>,
+        fault: Fault,
+    ) -> anyhow::Result<()> {
+        self.with_vcpus(|vm, cpus| arch::rewind::clocks(vm, cpus, time, stale, fault))
     }
 
     fn devices(&self, mark: &Mark, fault: Fault) -> anyhow::Result<()> {
@@ -432,6 +449,20 @@ impl Vm {
             }
             Ok(())
         })?;
+        #[cfg(feature = "testing")]
+        if fault == Fault::ClockByte {
+            let gpa = mark.state.processors[0]
+                .msrs
+                .iter()
+                .find(|m| m.index == 0x4b56_4d01 && m.data & 1 != 0)
+                .context("system clock disabled")?
+                .data
+                & !1;
+            let at = GuestAddress(gpa);
+            let old = self.maker.guest.read_obj::<u8>(at)?;
+            self.maker.guest.write_obj(old ^ 1, at)?;
+        }
+        prove::ownership(self, mark)?;
         if full {
             prove::ram(self, mark, "processor restore")?;
         }
@@ -440,7 +471,7 @@ impl Vm {
             *lock(&self.still) = None;
         }
         let stale = lock(&self.still).take();
-        self.with_vcpus(|vm, cpus| arch::rewind::clocks(vm, cpus, &mark.time, stale, fault))?;
+        self.arm(&mark.time, stale, fault)?;
         step("clocks");
         self.thaw()
             .map_err(|lost| anyhow::anyhow!("lost devices: {lost:?}"))?;
