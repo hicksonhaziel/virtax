@@ -6,6 +6,7 @@ mod mapped;
 mod queue;
 mod request;
 mod room;
+pub mod scratch;
 pub use room::reserve;
 #[cfg(feature = "testing")]
 pub use room::reserve_for_tests;
@@ -47,6 +48,10 @@ type Result<T> = std::result::Result<T, Error>;
 
 pub trait Block: Send + Sync + 'static {
     type Error: std::fmt::Display;
+
+    fn scratch(&self) -> Option<&dyn scratch::Orders> {
+        None
+    }
 
     fn size(&self) -> u64;
     fn read(&self, at: u64, into: &mut [u8]) -> std::result::Result<(), Self::Error>;
@@ -578,6 +583,12 @@ impl<B: Block> VhostUserBackendReqHandlerMut for Device<B> {
         size: u32,
         _flags: VhostUserConfigFlags,
     ) -> Result<Vec<u8>> {
+        if offset == scratch::OFFSET
+            && size == scratch::STATUS as u32
+            && let Some(disk) = self.disk.scratch()
+        {
+            return Ok(disk.status().to_vec());
+        }
         let config = self.config();
         let start = usize::try_from(offset).map_err(|_| Error::InvalidParam)?;
         let end = start
@@ -589,12 +600,23 @@ impl<B: Block> VhostUserBackendReqHandlerMut for Device<B> {
             .ok_or(Error::InvalidParam)
     }
 
-    fn set_config(
-        &mut self,
-        _offset: u32,
-        _buf: &[u8],
-        _flags: VhostUserConfigFlags,
-    ) -> Result<()> {
+    fn set_config(&mut self, offset: u32, buf: &[u8], flags: VhostUserConfigFlags) -> Result<()> {
+        // Only the frontend owns this private window. Its normal device
+        // configuration remains read-only, and guests never see the window.
+        if offset == scratch::OFFSET
+            && flags == VhostUserConfigFlags::WRITABLE
+            && let Some(disk) = self.disk.scratch()
+        {
+            let Some((&op, expected)) = buf.split_first() else {
+                return Err(Error::InvalidParam);
+            };
+            if expected != disk.status() {
+                return Err(Error::InvalidParam);
+            }
+            return disk
+                .order(op, self.mapped.rings())
+                .map_err(Error::ReqHandlerError);
+        }
         Err(Error::InvalidOperation(
             "the block's configuration is read only",
         ))
