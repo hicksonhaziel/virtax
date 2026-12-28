@@ -122,7 +122,13 @@ pub(super) fn ownership(vm: &Vm, mark: &Mark, hot: &[u64], clocks: bool) -> anyh
             } else {
                 "unexpected"
             };
-            if let Some(i) = want.iter().zip(&actual).position(|(a, b)| a != b) {
+            if want != actual.as_slice() {
+                // Search byte by byte only when reporting a mismatch.
+                let i = want
+                    .iter()
+                    .zip(&actual)
+                    .position(|(a, b)| a != b)
+                    .context("page comparison disagrees")?;
                 anyhow::bail!(
                     "restore: {kind} page {page} offset {i:#x} expected {:#x}, read {:#x}, allowed {allowed:?}",
                     want[i],
