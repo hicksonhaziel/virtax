@@ -35,6 +35,14 @@ pub trait Function: Send {
     fn thaw(&mut self);
     fn save(&mut self) -> anyhow::Result<saved::Device>;
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    fn stage(&mut self, _device: &saved::Device, _keep: bool) -> anyhow::Result<()> {
+        anyhow::bail!("device does not support live restore")
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    fn quiet(&self) -> bool {
+        false
+    }
     /// The function is put in `slot`, which may not be the one it was made
     /// in: what it is known by there (its messages' device) follows it.
     fn relocate(&mut self, _slot: usize) {}
@@ -600,6 +608,33 @@ impl Root {
             .collect::<anyhow::Result<Vec<_>>>()?;
         steps.push((String::from("save"), started.elapsed().as_micros()));
         Ok(saved)
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    pub(super) fn quiet(&mut self) -> bool {
+        self.functions().all(|f| f.quiet())
+    }
+
+    /// A marked machine cannot change slots. Keep the backends stopped
+    /// until the controller, processor and clock checks have all passed.
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    pub(super) fn stage(&mut self, state: &saved::State, keep: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.functions().count() == state.devices.len(),
+            "device count changed"
+        );
+        for d in &state.devices {
+            self.functions
+                .get_mut(usize::try_from(d.slot)?)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| anyhow::anyhow!("missing marked slot"))?
+                .stage(d, keep)?;
+        }
+        self.owed = state
+            .owed
+            .iter()
+            .fold(0, |bits, slot| bits | slot_bit(*slot as usize));
+        Ok(())
     }
 
     /// Restores the devices of a saved state, and the slots whose eject the

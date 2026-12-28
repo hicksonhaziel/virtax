@@ -101,3 +101,66 @@ pub(super) fn ram(vm: &Vm, mark: &Mark, writer: &str) -> anyhow::Result<String> 
     }
     Ok(digest)
 }
+
+pub(super) fn devices(vm: &Vm, state: &saved::State) -> anyhow::Result<()> {
+    use super::lock;
+    let legacy = state.legacy.as_ref().context("missing legacy state")?;
+    ensure!(
+        lock(&vm.serial).save() == *legacy.serial.as_ref().context("missing serial")?,
+        "serial state differs"
+    );
+    ensure!(
+        lock(&vm.timer).base() == legacy.timer,
+        "ACPI timer base differs"
+    );
+    let rtc = lock(&vm.clock);
+    ensure!(
+        u32::from(rtc.index()) == legacy.clock_index && rtc.setting() == legacy.clock_setting,
+        "RTC differs"
+    );
+    drop(rtc);
+    {
+        let mut root = lock(&vm.root);
+        ensure!(root.quiet(), "queue running during proof");
+        ensure!(
+            root.address() == legacy.pci_address && root.owed() == state.owed,
+            "PCI state differs"
+        );
+        let live = root.save()?;
+        ensure!(live.len() == state.devices.len(), "device count differs");
+        for (got, want) in live.iter().zip(&state.devices) {
+            if let (Some(a), Some(b)) = (&got.transport, &want.transport) {
+                for (i, (x, y)) in a.queues.iter().zip(&b.queues).enumerate() {
+                    ensure!(
+                        x == y,
+                        "{} queue {i}: expected {:?}, read {:?}",
+                        want.name,
+                        y.position,
+                        x.position
+                    );
+                }
+            }
+            ensure!(got == want, "device {} differs", want.name);
+        }
+    }
+    for (i, want) in state
+        .chips
+        .as_ref()
+        .context("missing chips")?
+        .irqchips
+        .iter()
+        .enumerate()
+    {
+        let mut chip = kvm_bindings::kvm_irqchip {
+            chip_id: u32::try_from(i)?,
+            ..Default::default()
+        };
+        vm.vm.get_irqchip(&mut chip)?;
+        same(
+            ["PIC master", "PIC slave", "IOAPIC"][i],
+            want,
+            chip.as_bytes(),
+        )?;
+    }
+    Ok(())
+}

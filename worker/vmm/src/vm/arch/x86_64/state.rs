@@ -521,6 +521,18 @@ pub fn restore_chips(
     _irqchip: &super::Irqchip,
     saved: &saved::Chips,
 ) -> anyhow::Result<()> {
+    restore_interrupts(vm, saved, false)?;
+    let mut clock: kvm_clock_data = read(&saved.clock, "clock")?;
+    clock.flags = 0;
+    vm.set_clock(&clock)?;
+    Ok(())
+}
+
+pub(crate) fn restore_interrupts(
+    vm: &VmFd,
+    saved: &saved::Chips,
+    skip_ioapic: bool,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         saved.irqchips.len() == CHIPS.len(),
         "the state has {} interrupt controllers where a machine has {}",
@@ -533,11 +545,10 @@ pub fn restore_chips(
             chip.chip_id == chip_id,
             "the state's interrupt controllers are out of order"
         );
-        vm.set_irqchip(&chip)?;
+        if !skip_ioapic || chip_id != KVM_IRQCHIP_IOAPIC {
+            vm.set_irqchip(&chip)?;
+        }
     }
-    let mut clock: kvm_clock_data = read(&saved.clock, "clock")?;
-    clock.flags = 0;
-    vm.set_clock(&clock)?;
     Ok(())
 }
 

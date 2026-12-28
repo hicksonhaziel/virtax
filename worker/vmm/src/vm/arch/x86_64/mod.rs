@@ -21,12 +21,12 @@ use vm_memory::GuestMemoryMmap;
 pub use layout::{COMEBACK, GENERATION, Stretch, ram};
 pub use legacy::{AcpiTimer as Timer, Clock};
 pub use shown::{NotShown, Shown};
-#[cfg(feature = "testing")]
-pub(crate) use state::rewind;
 pub use state::{
     Host, Still, chips_early, msrs_carried, msrs_here, processor_as, restore_chips,
     restore_processor, run_on, save_chips, save_processor, shown_here, shown_saved, still,
 };
+#[cfg(feature = "testing")]
+pub(crate) use state::{restore_interrupts, rewind};
 
 pub const ARCHITECTURE: crate::proto::saved::Architecture =
     crate::proto::saved::Architecture::X8664;

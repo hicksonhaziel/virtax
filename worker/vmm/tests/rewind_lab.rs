@@ -204,14 +204,41 @@ async fn boot(case: &str) {
         tokio::task::yield_now().await;
     }
     let storage = Storage::new(&socket, tokio::runtime::Handle::current());
-    let lab = Lab::new(RAM);
+    let loaded = matches!(
+        case,
+        "load"
+            | "short"
+            | "held"
+            | "queue"
+            | "ioapic"
+            | "serial"
+            | "early"
+            | "t3"
+            | "power"
+            | "panic"
+            | "reboot"
+            | "triple"
+            | "end"
+            | "two"
+            | "capture"
+    );
+    let size = if loaded { 512 << 20 } else { RAM };
+    let count = if case == "two" { 2 } else { 1 };
+    let lab = Lab::new(size);
     let backing = Backing::Module(lab.name.clone());
     let fittings = Fittings {
         interrupt_controller: fitting::InterruptController::GicV3,
         seen: None,
         boot: fitting::Boot::Kernel {
             kernel: wanted("VIRTAX_TRY_KERNEL").into(),
-            command_line: "console=ttyS0 root=/dev/vda ro init=/init panic=-1".into(),
+            command_line: format!(
+                "console=ttyS0 root=/dev/vda ro init=/init panic=-1 {}",
+                match case {
+                    "triple" => "reboot=t",
+                    "reboot" | "panic" | "end" => "reboot=k",
+                    _ => "",
+                }
+            ),
             initramfs: None,
         },
         taps: Default::default(),
@@ -227,7 +254,7 @@ async fn boot(case: &str) {
     };
     let (mut vm, _ended) = tokio::task::spawn_blocking(move || {
         start(
-            &machine(1, RAM, None),
+            &machine(count, size, None),
             &fittings,
             &backing,
             &storage,
@@ -238,7 +265,9 @@ async fn boot(case: &str) {
     .await
     .expect("VM starts");
     assert_eq!(console.line("GUEST uname -r ").await, "6.18.66");
-    if case == "memory" {
+    if loaded {
+        under_load(&mut vm, &mut console, case).await;
+    } else if case == "memory" {
         memory_only(&vm, &lab, &mut console).await;
     } else {
         rewind(&mut vm, &lab, &mut console, case).await;
@@ -394,4 +423,68 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
     assert!(vm.rewind(&mark).is_err());
     assert!(!vm.is_parked());
     println!("UNMARKED stale handle refused, VM running");
+}
+
+async fn challenge(vm: &Vm, console: &mut Console, nonce: u32) {
+    let mut command = [b'q'; 5];
+    command[1..].copy_from_slice(&nonce.to_ne_bytes());
+    assert_eq!(vm.type_in(&command), command.len());
+    let reply = console.line("BOTH ").await;
+    assert_eq!(
+        reply.split_whitespace().next(),
+        Some(nonce.to_string().as_str())
+    );
+}
+
+async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
+    assert!(
+        console
+            .line("READY ")
+            .await
+            .starts_with("unix tcp direct timer fork")
+    );
+    let (fault, rounds) = match case {
+        "load" => (Fault::None, 1000),
+        "short" | "two" => (Fault::None, 10),
+        "queue" => (Fault::Queue, 1),
+        "held" => (Fault::Held, 1),
+        "serial" => (Fault::Serial, 1),
+        "ioapic" => (Fault::Ioapic, 1),
+        "early" => (Fault::Early, 1),
+        "t3" => (Fault::Offset, 2),
+        _ => panic!("unrecognised case {case}"),
+    };
+    let mut seed =
+        std::env::var("VIRTAX_TRY_SEED").map_or(0x51ed270b_u32, |s| s.parse().expect("seed"));
+    assert_ne!(seed, 0);
+    println!("LOAD seed={seed} rounds={rounds} full_every=25");
+    assert_eq!(vm.type_in(b"w"), 1);
+    console.line("BUSY ").await;
+    let mark = vm.mark().expect("mark under load");
+    println!("MARK hash={}", mark.digest);
+    // Require one completed direct read after marking. A time delay alone
+    // can leave both the old and restored queue at exactly the same index.
+    challenge(vm, console, 0).await;
+    for n in 1..=rounds {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let delay = seed % 8000;
+        // Exercise a new interruption point rather than waiting for idle.
+        tokio::time::sleep(Duration::from_micros(u64::from(delay))).await;
+        let full = n == 1 || n % 25 == 0 || n == rounds;
+        let report = vm.rewind_checked(&mark, fault, full).unwrap_or_else(|e| {
+            assert!(vm.is_parked());
+            panic!("REFUSED {case} run={n} parked=true: {e:#}");
+        });
+        if full {
+            assert_eq!(report.digest, mark.digest);
+        }
+        challenge(vm, console, seed).await;
+        println!(
+            "CHECK run={n} delay_us={delay} nonce={seed} pages={} full={full}",
+            report.released
+        );
+    }
+    vm.unmark(&mark).expect("unmark");
 }

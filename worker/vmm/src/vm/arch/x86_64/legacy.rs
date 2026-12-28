@@ -95,6 +95,11 @@ impl AcpiTimer {
     }
 
     /// What the timer has counted now.
+    #[cfg(feature = "testing")]
+    pub(crate) fn base(&self) -> u32 {
+        self.from
+    }
+
     pub fn count(&self) -> u32 {
         Self::counted(self.from, self.since.elapsed())
     }

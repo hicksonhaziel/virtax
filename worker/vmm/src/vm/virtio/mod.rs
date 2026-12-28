@@ -1020,6 +1020,15 @@ impl Transport {
     }
 
     pub fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        self.restore_transport(device, false, false)
+    }
+
+    fn restore_transport(
+        &mut self,
+        device: &saved::Device,
+        parked: bool,
+        keep: bool,
+    ) -> anyhow::Result<()> {
         let name = self.label.name.clone();
         anyhow::ensure!(
             device.kind() == self.label.kind && device.name == name,
@@ -1114,6 +1123,14 @@ impl Transport {
         }
         self.unusable = self.status & (DRIVER_OK | NEEDS_RESET) == DRIVER_OK | NEEDS_RESET
             && self.queues_from(Activated::FromState, &positions).is_err();
+        if parked {
+            self.lost = false;
+            self.unjoined = false;
+            if !keep {
+                self.held = self.running().then_some(positions);
+            }
+            return Ok(());
+        }
         if self.running() {
             match self.start(Activated::FromState, &positions) {
                 Ok(()) => {}
@@ -1280,6 +1297,16 @@ impl Function for Transport {
 
     fn save(&mut self) -> anyhow::Result<saved::Device> {
         Self::save(self)
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    fn stage(&mut self, device: &saved::Device, keep: bool) -> anyhow::Result<()> {
+        self.restore_transport(device, true, keep)
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    fn quiet(&self) -> bool {
+        !self.running() || self.held.is_some()
     }
 
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {

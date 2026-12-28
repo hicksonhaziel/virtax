@@ -47,6 +47,10 @@ pub(crate) fn processor(
     if fault == Fault::Xsave {
         live.xsave[160] ^= 1;
     }
+    // On a live vCPU KVM computes PPR before refreshing its cached highest
+    // in-service interrupt. Install the marked ISR first, so the ordinary
+    // LAPIC restore derives PPR from this mark, not the previous execution.
+    vcpu.set_lapic(&read(&saved.lapic, "local APIC")?)?;
     restore_registers(vcpu, &live)?;
     if fault == Fault::Register {
         let mut bad = vcpu.get_regs()?;

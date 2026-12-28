@@ -142,6 +142,8 @@ pub enum Unresizable {
 
 pub struct Vm {
     #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+    port: (EventFd, serial::Output),
+    #[cfg(all(target_arch = "x86_64", feature = "testing"))]
     module: Option<rewind::Module>,
     processors: Processors,
     root: Arc<Mutex<pci::Root>>,
@@ -1404,6 +1406,8 @@ impl Built {
     fn finish(self, wanted: Wanted, how: How) -> anyhow::Result<Vm> {
         let paused = tokio::sync::watch::Sender::new(wanted == Wanted::Pause);
         let running = Arc::new(Running::new(wanted != Wanted::Pause));
+        #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+        let port = (self.interrupt.try_clone()?, self.out.clone());
         let mut replugs = Vec::new();
         let Built {
             #[cfg(all(target_arch = "x86_64", feature = "testing"))]
@@ -1537,6 +1541,8 @@ impl Built {
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
+            #[cfg(all(target_arch = "x86_64", feature = "testing"))]
+            port,
             #[cfg(all(target_arch = "x86_64", feature = "testing"))]
             module,
             paused_us: std::sync::atomic::AtomicU64::new(0),

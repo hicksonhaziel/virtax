@@ -86,6 +86,11 @@ pub enum Fault {
     WallClock,
     Translations,
     Adjust,
+    Held,
+    Queue,
+    Ioapic,
+    Serial,
+    Early,
     Half,
     Msr,
     Xsave,
@@ -222,6 +227,57 @@ impl Vm {
         Ok(())
     }
 
+    fn devices(&self, mark: &Mark, fault: Fault) -> anyhow::Result<()> {
+        let saved = &mark.state;
+        let legacy = saved.legacy.as_ref().context("no legacy state")?;
+        let chips = saved.chips.as_ref().context("no controllers")?;
+        {
+            let mut root = lock(&self.root);
+            if fault == Fault::Queue {
+                let mut bad = saved.clone();
+                let q = bad
+                    .devices
+                    .iter_mut()
+                    .filter_map(|d| d.transport.as_mut())
+                    .flat_map(|t| &mut t.queues)
+                    .find_map(|q| q.position.as_mut())
+                    .context("no active queue")?;
+                q.next_avail ^= 1;
+                root.stage(&bad, false)?;
+            } else {
+                root.stage(saved, fault == Fault::Held)?;
+            }
+            root.set_address(legacy.pci_address);
+        }
+        {
+            let mut rtc = lock(&self.clock);
+            rtc.set_index(u8::try_from(legacy.clock_index)?);
+            rtc.set_setting(legacy.clock_setting);
+        }
+        lock(&self.timer).set_count(legacy.timer);
+        if fault == Fault::Serial {
+            // Make the abandoned FIFO observably different even on a quiet console.
+            self.type_in(b"!");
+        } else {
+            *lock(&self.serial) = super::serial::Port::restore(
+                legacy.serial.as_ref().context("no serial state")?,
+                self.port.0.try_clone()?,
+                self.port.1.clone(),
+            )?;
+        }
+        if fault == Fault::Ioapic {
+            use zerocopy::FromBytes;
+            // Select a different redirection register in the discarded state.
+            let mut old = chips.irqchips[2].clone();
+            old[16] ^= 1;
+            self.vm.set_irqchip(
+                &kvm_bindings::kvm_irqchip::read_from_bytes(&old)
+                    .map_err(|_| anyhow::anyhow!("bad chip size"))?,
+            )?;
+        }
+        arch::restore_interrupts(&self.vm, chips, fault == Fault::Ioapic)
+    }
+
     pub fn rewind(&mut self, mark: &Mark) -> anyhow::Result<Report> {
         self.rewind_with(mark, Fault::None)
     }
@@ -310,6 +366,11 @@ impl Vm {
             _ => release(0, pages)?,
         };
         step("release");
+        if fault == Fault::Early {
+            self.thaw()
+                .map_err(|lost| anyhow::anyhow!("lost: {lost:?}"))?;
+        }
+        ensure!(lock(&self.root).quiet(), "device active before RAM proof");
         let digest = if full {
             prove::ram(self, mark, "release")?
         } else {
@@ -320,6 +381,9 @@ impl Vm {
             "writable pages remain after release"
         );
         step("hash");
+        self.devices(mark, fault)?;
+        prove::devices(self, &mark.state)?;
+        step("devices");
         self.with_vcpus(|_, cpus| {
             arch::rewind::processor(cpus[0], &mark.state.processors[0], fault)
         })?;
