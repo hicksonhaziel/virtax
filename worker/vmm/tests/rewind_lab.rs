@@ -232,6 +232,9 @@ async fn boot(case: &str) {
         case,
         "load"
             | "wide"
+            | "speed-all"
+            | "speed-runs"
+            | "speed-hot"
             | "sample"
             | "short"
             | "held"
@@ -506,6 +509,7 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
             .starts_with("unix tcp direct timer fork")
     );
     let (fault, rounds) = match case {
+        "speed-all" | "speed-runs" | "speed-hot" => (Fault::None, 120),
         "load" | "wide" => (Fault::None, 1000),
         "sample" => (Fault::None, 10),
         "short" | "two" => (Fault::None, 10),
@@ -517,6 +521,9 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
         "t3" => (Fault::Offset, 2),
         _ => panic!("unrecognised case {case}"),
     };
+    let speed = case.starts_with("speed-");
+    let mut trial = matches!(case, "speed-runs" | "speed-hot")
+        .then(|| virtax_vmm::vm::rewind::Trial::new(case == "speed-hot"));
     let mut seed =
         std::env::var("VIRTAX_TRY_SEED").map_or(0x51ed270b_u32, |s| s.parse().expect("seed"));
     assert_ne!(seed, 0);
@@ -549,7 +556,12 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
             console.cut(n);
             panic!("guest fell before rewind {n}: {event:?}");
         }
-        let report = vm.rewind_checked(&mark, fault, full).unwrap_or_else(|e| {
+        let result = if let Some(t) = &mut trial {
+            vm.rewind_trial(&mark, full, t)
+        } else {
+            vm.rewind_checked(&mark, fault, full)
+        };
+        let report = result.unwrap_or_else(|e| {
             assert!(vm.is_parked());
             panic!("REFUSED {case} run={n} parked=true: {e:#}");
         });
@@ -560,6 +572,13 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
         console.cut(n);
         challenge(vm, console, seed).await;
         let answered_us = started.elapsed().as_micros();
+        if speed {
+            let (calls, kept) = trial.as_ref().map_or((1, 0), |t| (t.calls, t.retained()));
+            println!(
+                "SPEED run={n} kept={kept} calls={calls} rewind_us={rewind_us} answered_us={answered_us} steps_us={:?}",
+                report.steps
+            );
+        }
         if let Some(progress) = report.progress {
             let loops = progress as u32;
             let forks = progress >> 32;

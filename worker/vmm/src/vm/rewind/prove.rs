@@ -75,10 +75,10 @@ pub(super) fn processor(cpu: &VcpuFd, state: &saved::Processor) -> anyhow::Resul
 
 /// KVM takes a writable reference when it restores an enabled pvclock
 /// address. That can create a private page without changing a byte.
-pub(super) fn ownership(vm: &Vm, mark: &Mark) -> anyhow::Result<()> {
+pub(super) fn ownership(vm: &Vm, mark: &Mark, hot: &[u64], clocks: bool) -> anyhow::Result<()> {
     use super::PAGE;
     let held = mark.control.holds(&mark.top)??;
-    if held.is_empty() {
+    if held.is_empty() && hot.is_empty() {
         return Ok(());
     }
     let mut allowed = std::collections::BTreeSet::new();
@@ -95,6 +95,7 @@ pub(super) fn ownership(vm: &Vm, mark: &Mark) -> anyhow::Result<()> {
         }
     }
     let ram = arch::ram(vm.size);
+    let mut retained = 0;
     for run in held {
         for offset in (run.from.0..run.from.0 + run.size.0).step_by(4096) {
             let part = ram
@@ -110,7 +111,11 @@ pub(super) fn ownership(vm: &Vm, mark: &Mark) -> anyhow::Result<()> {
                 .context("no marked page")?;
             let mut actual = [0; 4096];
             vm.maker.guest.read_slice(&mut actual, GuestAddress(gpa))?;
-            let kind = if wall.contains(&page) {
+            let kept = hot.binary_search(&offset).is_ok();
+            retained += usize::from(kept);
+            let kind = if kept {
+                "retained"
+            } else if wall.contains(&page) {
                 "wall clock (0x4b564d00)"
             } else if allowed.contains(&page) {
                 "system time"
@@ -125,11 +130,12 @@ pub(super) fn ownership(vm: &Vm, mark: &Mark) -> anyhow::Result<()> {
                 );
             }
             ensure!(
-                allowed.contains(&page),
+                kept || (clocks && allowed.contains(&page)),
                 "restore: {kind} page {page} identical but private, allowed {allowed:?}"
             );
         }
     }
+    ensure!(retained == hot.len(), "missing retained pages");
     Ok(())
 }
 

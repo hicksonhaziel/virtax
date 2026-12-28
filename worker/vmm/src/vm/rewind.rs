@@ -13,6 +13,10 @@ use vm_memory::{Bytes, GuestAddress};
 use super::{Backing, Taken, Vm, arch, lock, memory::Giver, saved, vcpu::Paused};
 
 mod prove;
+#[cfg(feature = "testing")]
+mod trial;
+#[cfg(feature = "testing")]
+pub use trial::Trial;
 
 const PAGE: u64 = 4096;
 
@@ -370,6 +374,32 @@ impl Vm {
         fault: Fault,
         full: bool,
     ) -> anyhow::Result<Report> {
+        self.restore_mark(
+            mark,
+            fault,
+            full,
+            #[cfg(feature = "testing")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn rewind_trial(
+        &mut self,
+        mark: &Mark,
+        full: bool,
+        trial: &mut Trial,
+    ) -> anyhow::Result<Report> {
+        self.restore_mark(mark, Fault::None, full, Some(trial))
+    }
+
+    fn restore_mark(
+        &mut self,
+        mark: &Mark,
+        fault: Fault,
+        full: bool,
+        #[cfg(feature = "testing")] mut trial: Option<&mut Trial>,
+    ) -> anyhow::Result<Report> {
         ensure!(
             self.lab_memory()?.active && mark.owner.ptr_eq(&Arc::downgrade(&self.vm)),
             "stale mark"
@@ -446,6 +476,11 @@ impl Vm {
                 release(1, u64::MAX)?
             }
             Fault::Release => release(1, u64::MAX)?,
+            #[cfg(feature = "testing")]
+            _ if trial.is_some() => trial
+                .as_mut()
+                .context("trial")?
+                .reset(self, mark, release)?,
             _ => release(0, pages)?,
         };
         step("release");
@@ -459,10 +494,18 @@ impl Vm {
         } else {
             String::new()
         };
-        ensure!(
-            mark.control.holds(&mark.top)??.is_empty(),
-            "writable pages remain after release"
-        );
+        #[cfg(feature = "testing")]
+        let hot = trial.as_deref().map_or(&[][..], Trial::hot);
+        #[cfg(not(feature = "testing"))]
+        let hot: &[u64] = &[];
+        if hot.is_empty() {
+            ensure!(
+                mark.control.holds(&mark.top)??.is_empty(),
+                "writable pages remain after release"
+            );
+        } else {
+            prove::ownership(self, mark, hot, false)?;
+        }
         step("hash");
         self.devices(mark, fault)?;
         prove::devices(self, &mark.state)?;
@@ -488,7 +531,7 @@ impl Vm {
             let old = self.maker.guest.read_obj::<u8>(at)?;
             self.maker.guest.write_obj(old ^ 1, at)?;
         }
-        prove::ownership(self, mark)?;
+        prove::ownership(self, mark, hot, true)?;
         if full {
             prove::ram(self, mark, "processor restore")?;
         }
