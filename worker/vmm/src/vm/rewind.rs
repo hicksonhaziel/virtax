@@ -12,6 +12,8 @@ use vm_memory::{Bytes, GuestAddress};
 
 use super::{Backing, Taken, Vm, arch, lock, memory::Giver, saved, vcpu::Paused};
 
+mod prove;
+
 const PAGE: u64 = 4096;
 
 pub(super) struct Module {
@@ -61,6 +63,7 @@ pub struct Mark {
     top: MemoryLayerName,
     state: saved::State,
     time: arch::Still,
+    bytes: Vec<u8>,
     pub digest: String,
     pub taken_at: Instant,
 }
@@ -83,6 +86,9 @@ pub enum Fault {
     WallClock,
     Translations,
     Adjust,
+    Half,
+    Msr,
+    Xsave,
 }
 
 impl Vm {
@@ -142,18 +148,47 @@ impl Vm {
         self.unmarked()?;
         self.lab_memory()?;
         let control = Control::open()?;
-        // Only the guarded run path can leave a pause from here on. A
-        // failure while marking or restoring must not be resumed by mistake.
+        ensure!(!self.is_parked(), "cannot mark a paused machine");
         self.module.as_mut().context("no memory")?.active = true;
+        let result = self.capture(control);
+        if result.is_err() {
+            self.module.as_mut().context("no memory")?.active = false;
+            if self.is_parked() {
+                self.resume().map_err(|lost| {
+                    anyhow::anyhow!("mark failed and devices are unavailable: {lost:?}")
+                })?;
+            }
+        }
+        result
+    }
+
+    fn capture(&mut self, control: Control) -> anyhow::Result<Mark> {
         self.parked()?;
         let (state, _) = self.save_timed()?;
         let module = self.lab_memory()?;
-        let time = lock(&self.still).take().context("no saved clock")?;
         let before = module.region(&control, self.size)?;
-        let top =
-            MemoryLayerName::try_from(format!("rewind-{}-{}", std::process::id(), before.region))?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let top = MemoryLayerName::try_from(format!("rewind-{}-{id}", std::process::id()))?;
+        // Keep a byte reference for first-difference reports. All fallible
+        // reads precede freeze, so a failed capture leaves no partial mark.
+        let mut bytes = vec![0; usize::try_from(self.size)?];
+        for part in arch::ram(self.size) {
+            let start = usize::try_from(part.offset)?;
+            self.maker.guest.read_slice(
+                &mut bytes[start..start + usize::try_from(part.size)?],
+                GuestAddress(part.at),
+            )?;
+        }
+        let mut digest = String::new();
+        for byte in Sha256::digest(&bytes) {
+            write!(digest, "{byte:02x}")?;
+        }
         let frozen = control.freeze(&before.region, &top)??;
         ensure!(frozen.chain.own == top, "wrong writable layer after freeze");
+        self.thaw()
+            .map_err(|lost| anyhow::anyhow!("lost devices: {lost:?}"))?;
+        let time = lock(&self.still).take().context("no saved clock")?;
         let mark = Mark {
             owner: Arc::downgrade(&self.vm),
             control,
@@ -161,14 +196,30 @@ impl Vm {
             top,
             state,
             time,
-            digest: self.digest()?,
+            digest,
+            bytes,
             taken_at: Instant::now(),
         };
-        // No host-time notification. Keep the mark's offset for the first run.
-        self.thaw()
-            .map_err(|lost| anyhow::anyhow!("lost devices: {lost:?}"))?;
         self.run();
         Ok(mark)
+    }
+
+    /// Release the right to rewind. Frozen layers remain part of the live
+    /// region until it is removed, so writes made after the mark survive.
+    pub fn unmark(&mut self, mark: &Mark) -> anyhow::Result<()> {
+        ensure!(
+            !self.is_parked(),
+            "cannot discard a mark on a parked machine"
+        );
+        let module = self.lab_memory()?;
+        ensure!(
+            module.active
+                && mark.owner.ptr_eq(&Arc::downgrade(&self.vm))
+                && module.region(&mark.control, self.size)?.own == mark.top,
+            "stale mark"
+        );
+        self.module.as_mut().context("no memory")?.active = false;
+        Ok(())
     }
 
     pub fn rewind(&mut self, mark: &Mark) -> anyhow::Result<Report> {
@@ -177,6 +228,19 @@ impl Vm {
 
     /// Any error after parking is terminal. Do not resume a partial restore.
     pub fn rewind_with(&mut self, mark: &Mark, fault: Fault) -> anyhow::Result<Report> {
+        self.rewind_checked(mark, fault, true)
+    }
+
+    pub fn rewind_checked(
+        &mut self,
+        mark: &Mark,
+        fault: Fault,
+        full: bool,
+    ) -> anyhow::Result<Report> {
+        ensure!(
+            self.lab_memory()?.active && mark.owner.ptr_eq(&Arc::downgrade(&self.vm)),
+            "stale mark"
+        );
         ensure!(
             !self.is_parked(),
             "previous operation left the machine parked"
@@ -213,16 +277,44 @@ impl Vm {
                 let skip = runs.first().context("no held page to skip")?.from.0 / PAGE;
                 release(0, skip)? + release(skip + 1, pages - skip - 1)?
             }
+            Fault::Half => {
+                let runs = mark.control.holds(&mark.top)??;
+                let total: u64 = runs.iter().map(|r| r.size.0 / PAGE).sum();
+                ensure!(total >= 2, "need at least two private pages");
+                let mut left = total / 2;
+                for run in runs {
+                    let count = left.min(run.size.0 / PAGE);
+                    ensure!(
+                        release(run.from.0 / PAGE, count)? == count,
+                        "partial release count differs"
+                    );
+                    left -= count;
+                    if left == 0 {
+                        break;
+                    }
+                }
+                let retained: u64 = mark
+                    .control
+                    .holds(&mark.top)??
+                    .iter()
+                    .map(|r| r.size.0 / PAGE)
+                    .sum();
+                ensure!(
+                    retained == total - total / 2,
+                    "wrong number left after half release"
+                );
+                println!("HALF held={total} retained={retained}");
+                release(1, u64::MAX)?
+            }
             Fault::Release => release(1, u64::MAX)?,
             _ => release(0, pages)?,
         };
         step("release");
-        let digest = self.digest()?;
-        ensure!(
-            digest == mark.digest,
-            "RAM after release: expected {} got {digest}",
-            mark.digest
-        );
+        let digest = if full {
+            prove::ram(self, mark, "release")?
+        } else {
+            String::new()
+        };
         ensure!(
             mark.control.holds(&mark.top)??.is_empty(),
             "writable pages remain after release"
@@ -232,11 +324,10 @@ impl Vm {
             arch::rewind::processor(cpus[0], &mark.state.processors[0], fault)
         })?;
         step("processor");
-        let after = self.digest()?;
-        ensure!(
-            after == digest,
-            "register restore wrote RAM: expected {digest} got {after}"
-        );
+        self.with_vcpus(|_, cpus| prove::processor(cpus[0], &mark.state.processors[0]))?;
+        if full {
+            prove::ram(self, mark, "processor restore")?;
+        }
         step("check");
         if fault != Fault::Still {
             *lock(&self.still) = None;

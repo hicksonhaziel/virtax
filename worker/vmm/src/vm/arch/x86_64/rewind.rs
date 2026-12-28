@@ -37,6 +37,16 @@ pub(crate) fn processor(
         vcpu.set_sregs(&flush)
             .context("cannot invalidate translations")?;
     }
+    if fault == Fault::Msr {
+        live.msrs
+            .iter_mut()
+            .find(|m| m.index == 0xc0000081)
+            .context("STAR unavailable")?
+            .data ^= 1 << 32;
+    }
+    if fault == Fault::Xsave {
+        live.xsave[160] ^= 1;
+    }
     restore_registers(vcpu, &live)?;
     if fault == Fault::Register {
         let mut bad = vcpu.get_regs()?;
@@ -80,7 +90,12 @@ pub(crate) fn clocks(
     }
     // Read back before entry. The TSC cannot have run for longer than
     // the host spent across the clock write and this read.
-    let (now, _) = tsc_and_deadline(cpu)?;
+    let (now, deadline) = tsc_and_deadline(cpu)?;
+    ensure!(
+        deadline == held.deadline,
+        "TSC deadline expected {} got {deadline}",
+        held.deadline
+    );
     let ticks = u128::from(khz) * start.elapsed().as_nanos() / 1_000_000;
     ensure!(
         u128::from(now.wrapping_sub(held.tsc)) <= ticks,

@@ -282,6 +282,10 @@ fn release_walks_one_gib_even_when_few_pages_are_held() {
 async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
     let (fault, rounds) = match case {
         "gate" => (Fault::None, 100),
+        "nohash" => (Fault::None, 5),
+        "msr" => (Fault::Msr, 1),
+        "xsave" => (Fault::Xsave, 1),
+        "half" => (Fault::Half, 1),
         "smoke" => (Fault::None, 3),
         "page" => (Fault::Page, 1),
         "release-error" => (Fault::Release, 1),
@@ -302,7 +306,7 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
         mark.digest
     );
     // No work between the mark and this rewind, or between the next pair.
-    if fault == Fault::None {
+    if fault == Fault::None && case != "nohash" {
         for n in 1..=2 {
             let report = vm.rewind(&mark).expect("immediate rewind");
             println!(
@@ -317,10 +321,10 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
         assert_eq!((dirty.0, dirty.1), (pid, count + 1));
         assert_ne!(dirty.2, sum);
         let started = Instant::now();
-        let result = if fault == Fault::None {
+        let result = if fault == Fault::None && case != "nohash" {
             vm.rewind(&mark)
         } else {
-            vm.rewind_with(&mark, fault)
+            vm.rewind_checked(&mark, fault, case != "nohash")
         };
         let report = match result {
             Ok(report) => report,
@@ -329,7 +333,7 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
                 println!("REFUSED case={case} run={n} paused={paused} error={error:#}");
                 assert!(paused);
                 assert!(vm.is_parked());
-                if fault == Fault::Release {
+                if matches!(fault, Fault::Release | Fault::Half) {
                     assert!(error.to_string().contains("cannot release guest memory"));
                     assert_eq!(
                         error
@@ -349,7 +353,11 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
             }
         };
         assert!(report.released >= (64 << 20) / PAGE);
-        assert_eq!(report.digest, mark.digest);
+        if case == "nohash" {
+            assert!(report.digest.is_empty());
+        } else {
+            assert_eq!(report.digest, mark.digest);
+        }
         assert_eq!(vm.type_in(b"r"), 1);
         let restored = console.count().await;
         assert_eq!((restored.0, restored.1, restored.2), (pid, count, sum));
@@ -378,5 +386,12 @@ async fn rewind(vm: &mut Vm, lab: &Lab, console: &mut Console, case: &str) {
             assert_eq!((later.0, later.1, later.2), (pid, count, sum));
         }
     }
-    assert_ne!(fault, Fault::Release, "release error went unnoticed");
+    assert!(
+        !matches!(fault, Fault::Release | Fault::Half),
+        "release error went unnoticed"
+    );
+    vm.unmark(&mark).expect("unmark");
+    assert!(vm.rewind(&mark).is_err());
+    assert!(!vm.is_parked());
+    println!("UNMARKED stale handle refused, VM running");
 }
