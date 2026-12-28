@@ -213,6 +213,8 @@ async fn boot(case: &str) {
     let loaded = matches!(
         case,
         "load"
+            | "wide"
+            | "sample"
             | "short"
             | "held"
             | "queue"
@@ -463,6 +465,18 @@ async fn challenge(vm: &Vm, console: &mut Console, nonce: u32) {
 }
 
 async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
+    let wide = matches!(case, "wide" | "sample");
+    let watch = if wide {
+        Some(
+            console
+                .line("PROGRESS ")
+                .await
+                .parse::<u64>()
+                .expect("progress page"),
+        )
+    } else {
+        None
+    };
     assert!(
         console
             .line("READY ")
@@ -470,7 +484,8 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
             .starts_with("unix tcp direct timer fork")
     );
     let (fault, rounds) = match case {
-        "load" => (Fault::None, 1000),
+        "load" | "wide" => (Fault::None, 1000),
+        "sample" => (Fault::None, 10),
         "short" | "two" => (Fault::None, 10),
         "queue" => (Fault::Queue, 1),
         "held" => (Fault::Held, 1),
@@ -486,7 +501,14 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
     println!("LOAD seed={seed} rounds={rounds} full_every=25");
     assert_eq!(vm.type_in(b"w"), 1);
     console.line("BUSY ").await;
-    let mark = vm.mark().expect("mark under load");
+    let mut mark = vm.mark().expect("mark under load");
+    let mut marked_forks = 0;
+    let mut crossed = 0;
+    if let Some(gpa) = watch {
+        let value = mark.watch(gpa).expect("watch guest progress");
+        marked_forks = value >> 32;
+        println!("AT_MARK loops={} forks={marked_forks}", value as u32);
+    }
     println!("MARK hash={}", mark.digest);
     // Require one completed direct read after marking. A time delay alone
     // can leave both the old and restored queue at exactly the same index.
@@ -495,10 +517,11 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
-        let delay = seed % 8000;
+        let delay = seed % if wide { 300_000 } else { 8000 };
         // Exercise a new interruption point rather than waiting for idle.
         tokio::time::sleep(Duration::from_micros(u64::from(delay))).await;
         let full = n == 1 || n % 25 == 0 || n == rounds;
+        let started = Instant::now();
         let report = vm.rewind_checked(&mark, fault, full).unwrap_or_else(|e| {
             assert!(vm.is_parked());
             panic!("REFUSED {case} run={n} parked=true: {e:#}");
@@ -506,11 +529,34 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
         if full {
             assert_eq!(report.digest, mark.digest);
         }
+        let rewind_us = started.elapsed().as_micros();
         challenge(vm, console, seed).await;
+        let answered_us = started.elapsed().as_micros();
+        if let Some(progress) = report.progress {
+            let loops = progress as u32;
+            let forks = progress >> 32;
+            assert_eq!(forks, u64::from(loops / 16));
+            if forks > marked_forks {
+                crossed += 1;
+            }
+            println!(
+                "WORK run={n} loops={loops} forks={forks} rewind_us={rewind_us} answered_us={answered_us} steps_us={:?}",
+                report.steps
+            );
+        }
         println!(
             "CHECK run={n} delay_us={delay} nonce={seed} pages={} full={full}",
             report.released
         );
+    }
+    if wide {
+        println!("CROSSED runs={crossed}");
+        if case == "wide" {
+            assert!(
+                crossed >= 200,
+                "too few rewinds crossed fork and MADV_DONTNEED"
+            );
+        }
     }
     vm.unmark(&mark).expect("unmark");
 }

@@ -66,9 +66,26 @@ pub struct Mark {
     bytes: Vec<u8>,
     pub digest: String,
     pub taken_at: Instant,
+    #[cfg(feature = "testing")]
+    watch: Option<GuestAddress>,
 }
 
 impl Mark {
+    /// The lab guest publishes its completed work in this aligned word.
+    #[cfg(feature = "testing")]
+    pub fn watch(&mut self, gpa: u64) -> anyhow::Result<u64> {
+        ensure!(gpa.is_multiple_of(8), "unaligned counter");
+        let ram = arch::ram(self.bytes.len() as u64);
+        let part = ram
+            .iter()
+            .find(|p| (p.at..p.at + p.size).contains(&gpa))
+            .context("counter outside RAM")?;
+        let offset = usize::try_from(part.offset + (gpa - part.at))?;
+        let value = u64::from_le_bytes(self.bytes[offset..offset + 8].try_into()?);
+        self.watch = Some(GuestAddress(gpa));
+        Ok(value)
+    }
+
     pub(crate) fn id(&self) -> String {
         self.top.to_string()
     }
@@ -77,6 +94,8 @@ impl Mark {
 pub struct Report {
     pub steps: Taken,
     pub released: u64,
+    #[cfg(feature = "testing")]
+    pub progress: Option<u64>,
     pub digest: String,
 }
 
@@ -249,6 +268,8 @@ impl Vm {
             digest,
             bytes,
             taken_at: Instant::now(),
+            #[cfg(feature = "testing")]
+            watch: None,
         };
         self.processors.watch_endings(true, fault == Fault::Port)?;
         self.run();
@@ -376,6 +397,11 @@ impl Vm {
                 && region.own == mark.top,
             "stale mark"
         );
+        #[cfg(feature = "testing")]
+        let progress = mark
+            .watch
+            .map(|at| self.maker.guest.read_obj::<u64>(at))
+            .transpose()?;
         step("validate");
         let pages = self.size / PAGE;
         let release = |first, count| {
@@ -480,6 +506,8 @@ impl Vm {
         Ok(Report {
             steps,
             released,
+            #[cfg(feature = "testing")]
+            progress,
             digest,
         })
     }
