@@ -82,6 +82,7 @@ pub enum Fault {
     Register,
     WallClock,
     Translations,
+    Adjust,
 }
 
 impl Vm {

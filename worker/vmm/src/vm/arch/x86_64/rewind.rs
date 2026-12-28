@@ -24,7 +24,8 @@ pub(crate) fn processor(
     // KVM writes wall time into guest RAM on SET_MSRS. The TSC and the
     // deadline belong to the final clock step, after the local APIC.
     live.msrs.retain(|msr| match msr.index {
-        TSC | TSC_ADJUST | TSC_DEADLINE => false,
+        TSC | TSC_DEADLINE => false,
+        TSC_ADJUST => fault != Fault::Adjust,
         WALL_CLOCK | WALL_CLOCK_NEW => fault == Fault::WallClock,
         _ => true,
     });
@@ -92,3 +93,7 @@ pub(crate) fn clocks(
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "rewind_tests.rs"]
+mod tests;
