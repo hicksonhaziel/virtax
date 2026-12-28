@@ -248,6 +248,7 @@ async fn boot(case: &str) {
             | "speed-all"
             | "speed-runs"
             | "speed-hot"
+            | "speed-pair"
             | "sample"
             | "short"
             | "held"
@@ -565,6 +566,7 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
     );
     let (fault, rounds) = match case {
         "speed-all" | "speed-runs" | "speed-hot" => (Fault::None, 120),
+        "speed-pair" => (Fault::None, 240),
         "load" | "wide" => (Fault::None, 1000),
         "sample" => (Fault::None, 10),
         "short" => (Fault::None, 10),
@@ -602,11 +604,25 @@ async fn under_load(vm: &mut Vm, console: &mut Console, case: &str) {
     // Require one completed direct read after marking. A time delay alone
     // can leave both the old and restored queue at exactly the same index.
     challenge(vm, console, 0).await;
+    let mut delay = 0;
     for n in 1..=rounds {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
-        let delay = seed % if wide { 300_000 } else { 8000 };
+        // Adjacent pairs share a requested delay but never a nonce. Reverse
+        // the order on alternate pairs so both paths run first equally often.
+        if case != "speed-pair" || n % 2 == 1 {
+            delay = seed % if wide { 300_000 } else { 8000 };
+        }
+        if case == "speed-pair" {
+            let policy = if matches!(n % 4, 1 | 0) {
+                Policy::All
+            } else {
+                Policy::Runs
+            };
+            mark.set_policy(policy);
+            println!("PAIR run={n} policy={policy:?}");
+        }
         // Exercise a new interruption point rather than waiting for idle.
         tokio::time::sleep(Duration::from_micros(u64::from(delay))).await;
         let full = n == 1 || n % 25 == 0 || n == rounds;
