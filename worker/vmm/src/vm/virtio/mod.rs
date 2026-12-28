@@ -181,6 +181,10 @@ pub enum Unjoined {
 }
 
 pub trait Backend: Send {
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    fn scratch(&self) -> anyhow::Result<crate::vm::rewind::Disk> {
+        anyhow::bail!("writable rewind needs a scratch volume")
+    }
     fn id(&self) -> u16;
     fn class(&self) -> u32;
     fn features(&self) -> u64;
@@ -1307,6 +1311,15 @@ impl Function for Transport {
     #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     fn quiet(&self) -> bool {
         !self.running() || self.held.is_some()
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    fn scratch(&self) -> anyhow::Result<super::rewind::Disk> {
+        anyhow::ensure!(
+            self.held.is_some() && !self.lost,
+            "scratch volume is not quiesced"
+        );
+        self.backend.scratch()
     }
 
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {

@@ -34,6 +34,10 @@ pub trait Function: Send {
     fn quiesce(&mut self) -> anyhow::Result<()>;
     fn thaw(&mut self);
     fn save(&mut self) -> anyhow::Result<saved::Device>;
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    fn scratch(&self) -> anyhow::Result<crate::vm::rewind::Disk> {
+        anyhow::bail!("writable rewind needs a scratch volume")
+    }
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
     #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     fn stage(&mut self, _device: &saved::Device, _keep: bool) -> anyhow::Result<()> {
@@ -613,6 +617,15 @@ impl Root {
     #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     pub(super) fn quiet(&mut self) -> bool {
         self.functions().all(|f| f.quiet())
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    pub(super) fn scratch(&self, slot: u32) -> anyhow::Result<super::rewind::Disk> {
+        self.functions
+            .get(usize::try_from(slot)?)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| anyhow::anyhow!("missing scratch slot"))?
+            .scratch()
     }
 
     /// A marked machine cannot change slots. Keep the backends stopped

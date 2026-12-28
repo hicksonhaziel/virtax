@@ -1,4 +1,4 @@
-//! An in-place rewind for the fixed-size, read-only disk lab.
+//! An in-place rewind for the fixed-size lab with read-only or scratch storage.
 //! Only opt-in builds expose rewind orders.
 use std::fmt::Write;
 use std::sync::{Arc, Weak};
@@ -12,6 +12,8 @@ use vm_memory::{Bytes, GuestAddress};
 
 use super::{Backing, Taken, Vm, arch, lock, memory::Giver, saved, vcpu::Paused};
 
+mod disk;
+pub use disk::Disk;
 mod prove;
 #[cfg(feature = "testing")]
 mod trial;
@@ -66,6 +68,7 @@ pub struct Mark {
     region: RegionName,
     top: MemoryLayerName,
     state: saved::State,
+    disk: Option<Disk>,
     time: arch::Still,
     bytes: Vec<u8>,
     pub digest: String,
@@ -199,8 +202,11 @@ impl Vm {
         let control = Control::open()?;
         ensure!(!self.is_parked(), "cannot mark a paused machine");
         self.module.as_mut().context("no memory")?.active = true;
-        let result = self.capture(control, fault);
-        if result.is_err() {
+        let mut ordered = false;
+        let result = self.capture(control, fault, &mut ordered);
+        // An order can have reached storage even if its answer was lost.
+        // Never resume a writable machine with an ambiguous disk boundary.
+        if result.is_err() && !ordered {
             self.module.as_mut().context("no memory")?.active = false;
             if self.is_parked() {
                 self.resume().map_err(|lost| {
@@ -211,13 +217,19 @@ impl Vm {
         result
     }
 
-    fn capture(&mut self, control: Control, fault: Fault) -> anyhow::Result<Mark> {
+    fn capture(
+        &mut self,
+        control: Control,
+        fault: Fault,
+        ordered: &mut bool,
+    ) -> anyhow::Result<Mark> {
         self.parked()?;
         let (state, _) = self.save_timed()?;
         ensure!(
             fault != Fault::Capture,
             "injected capture failure after device quiesce"
         );
+        let mut disk = None;
         for device in &state.devices {
             match device.kind() {
                 saved::Kind::Block => {
@@ -226,7 +238,13 @@ impl Vm {
                         .as_ref()
                         .context("no block transport")?
                         .driver_features;
-                    ensure!(features & (1 << 5) != 0, "rewind needs a read-only disk");
+                    if features & (1 << 5) == 0 {
+                        ensure!(
+                            disk.is_none(),
+                            "only one writable scratch volume is supported"
+                        );
+                        disk = Some(lock(&self.root).scratch(device.slot)?);
+                    }
                 }
                 saved::Kind::Net => anyhow::bail!("rewind needs isolated networking"),
                 _ => {}
@@ -253,6 +271,10 @@ impl Vm {
         }
         let frozen = control.freeze(&before.region, &top)??;
         ensure!(frozen.chain.own == top, "wrong writable layer after freeze");
+        if let Some(disk) = &disk {
+            *ordered = true;
+            disk.mark()?;
+        }
         // Exclude capture, hashing and freeze from the first run too.
         // Leave the pause clock available for rollback until thaw succeeds.
         {
@@ -268,6 +290,7 @@ impl Vm {
             region: before.region,
             top,
             state,
+            disk,
             time,
             digest,
             bytes,
@@ -294,8 +317,19 @@ impl Vm {
                 && module.region(&mark.control, self.size)?.own == mark.top,
             "stale mark"
         );
+        if let Some(disk) = &mark.disk {
+            ensure!(self.fallen().is_none(), "cannot unmark a fallen machine");
+            self.parked()?;
+            ensure!(self.fallen().is_none(), "cannot unmark a fallen machine");
+            lock(&self.root).quiesce()?;
+            disk.unmark()?;
+        }
         self.processors.watch_endings(false, false)?;
         self.module.as_mut().context("no memory")?.active = false;
+        if mark.disk.is_some() {
+            self.resume()
+                .map_err(|lost| anyhow::anyhow!("unmark lost {lost:?}"))?;
+        }
         Ok(())
     }
 
@@ -433,6 +467,10 @@ impl Vm {
             .map(|at| self.maker.guest.read_obj::<u64>(at))
             .transpose()?;
         step("validate");
+        if let Some(disk) = &mark.disk {
+            disk.rewind()?;
+            step("disk");
+        }
         let pages = self.size / PAGE;
         let release = |first, count| {
             module

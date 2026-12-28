@@ -1046,6 +1046,19 @@ impl Stopping {
 }
 
 impl Backend for VhostUserBlock {
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    fn scratch(&self) -> anyhow::Result<crate::vm::rewind::Disk> {
+        anyhow::ensure!(
+            self.started.is_empty() && self.in_flight.is_none(),
+            "block requests in flight"
+        );
+        let link = self.link.as_ref().context("scratch volume disconnected")?;
+        Ok(crate::vm::rewind::Disk::new(
+            link.frontend.clone(),
+            link.watched.try_clone()?,
+        ))
+    }
+
     fn id(&self) -> u16 {
         2
     }
