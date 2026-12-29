@@ -72,7 +72,7 @@ impl Cache {
             self.read(guest, offset)?;
         }
         ensure!(
-            self.pages.len() <= 16384 + self.clocks.len(),
+            self.pages.len() <= super::hot::MOST + self.clocks.len(),
             "too many marked pages"
         );
         Ok(())

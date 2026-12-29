@@ -6,6 +6,9 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use super::{PAGE, arch};
 
+/// The most pages a mark keeps private, whatever the size of its RAM.
+pub(super) const MOST: usize = 32768;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum Policy {
     All,
@@ -49,8 +52,9 @@ impl History {
                 }
             }
         }
-        // Adapt to the live working set, up to 1/16 of RAM or 64 MiB.
-        self.limit = held.next_power_of_two().min(total / 16).min(16384);
+        // Adapt to the live working set, up to 1/8 of RAM or 128 MiB. A
+        // limit below what every job writes faults the rest each time.
+        self.limit = held.next_power_of_two().min(total / 8).min(MOST);
         if candidates.len() > self.limit {
             candidates.select_nth_unstable(self.limit);
             candidates.truncate(self.limit);

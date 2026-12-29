@@ -42,13 +42,13 @@ fn incomplete_release_refuses_the_return() {
 fn high_frequent_pages_beat_low_intermittent_pages() {
     let mut h = History::default();
     for _ in 0..2 {
-        h.select(&[pages(512, 64)], 1024).unwrap();
+        h.select(&[pages(512, 128)], 1024).unwrap();
     }
     for _ in 0..3 {
-        h.select(&[pages(0, 100), pages(512, 64)], 1024).unwrap();
+        h.select(&[pages(0, 100), pages(512, 128)], 1024).unwrap();
     }
-    assert_eq!(h.limit, 64);
-    assert_eq!(h.hot.len(), 63);
+    assert_eq!(h.limit, 128);
+    assert_eq!(h.hot.len(), 126);
     assert!(h.hot.iter().all(|&at| at >= 512 * PAGE));
 }
 
