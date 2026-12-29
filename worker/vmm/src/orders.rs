@@ -82,7 +82,7 @@ struct Held {
     #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     mark: Option<(crate::vm::rewind::Mark, u64)>,
     #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
-    jobs: bool,
+    jobs: Option<run::Binding>,
     machine: Machine,
     fittings: Fittings,
     phase: Phase,
@@ -756,6 +756,10 @@ impl Orders {
                 if let Holding::Busy(held) = &mut *lock(&shared.holding)
                     && held.vm.take().is_some()
                 {
+                    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+                    {
+                        held.jobs = None;
+                    }
                     tracing::info!(machine = %held.machine.id, "the vmm ends, and its machine with it");
                 }
                 Ok(())
@@ -870,8 +874,7 @@ impl Shared {
                 _ => anyhow::bail!("only a fork can resume jobs from a point"),
             };
             self.install(held, vm, ended);
-            held.jobs = true;
-            socket.watch(Arc::downgrade(self), held.run, events);
+            held.jobs = Some(socket.watch(Arc::downgrade(self), held.run, events));
             return Ok(());
         }
         let vm = match state {
@@ -989,7 +992,7 @@ impl Shared {
         #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
         {
             held.mark = None;
-            held.jobs = false;
+            held.jobs = None;
         }
         held.vm = Some(vm);
         held.run = run;
@@ -1041,6 +1044,7 @@ impl Shared {
             #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
             {
                 held.mark = None;
+                held.jobs = None;
             }
             let vm = held.vm.take();
             held.ending = vm.is_some();
@@ -1357,7 +1361,7 @@ impl vmm_server::Vmm for Orders {
                 #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
                 mark: None,
                 #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
-                jobs: false,
+                jobs: None,
                 machine,
                 fittings,
                 phase: Phase::Stopped,
@@ -1597,6 +1601,7 @@ impl vmm_server::Vmm for Orders {
             #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
             {
                 held.mark = None;
+                held.jobs = None;
             }
             held.vm = None;
             held.phase = Phase::Stopped;
@@ -1663,7 +1668,7 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             };
             #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
-            run::can_pause(held.jobs, held.mark.is_some())?;
+            run::can_pause(held.jobs.is_some(), held.mark.is_some())?;
             // A processor whose thread ended leaves the machine ending: its
             // state is never taken, and it runs on as before until its end
             // stops or restarts it.

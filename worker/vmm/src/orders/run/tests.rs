@@ -76,7 +76,7 @@ fn each_boot_has_a_different_book() {
 fn run(drop_host: bool, duplicate: bool) {
     let (_dir, socket) = setup();
     let (tx, rx) = mpsc::sync_channel(8);
-    let mut host = UnixStream::connect(&socket.path).unwrap();
+    let mut host = UnixStream::connect(&socket.path.0).unwrap();
     host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (peer, _) = socket.listener.accept().unwrap();
     let fd = socket.book.as_raw_fd();
@@ -165,7 +165,7 @@ fn controller(full: bool) {
     let host = Command::new(std::env::var_os("MULLIGAN_HOST").unwrap())
         .arg("run")
         .arg("--socket")
-        .arg(&socket.path)
+        .arg(&socket.path.0)
         .args(["--prove", "7", "--", "never-run"])
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -218,7 +218,7 @@ fn controller(full: bool) {
     let mut epoch = [0; 8];
     socket.book.read_exact_at(&mut epoch, 64).unwrap();
     assert_eq!(u64::from_le_bytes(epoch), 1);
-    let path = socket.path.clone();
+    let path = socket.path.0.clone();
     drop(socket);
     assert!(!path.exists());
     println!("host killed at epoch 1, fake machine parked, endpoint removed");
@@ -264,7 +264,7 @@ impl Engine for Late {
 fn a_bell_right_after_the_deadline_is_a_timeout() {
     let (_dir, socket) = setup();
     let (tx, rx) = mpsc::sync_channel(8);
-    let mut host = UnixStream::connect(&socket.path).unwrap();
+    let mut host = UnixStream::connect(&socket.path.0).unwrap();
     host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (peer, _) = socket.listener.accept().unwrap();
     signal(&tx, Kind::Mark);
@@ -294,4 +294,18 @@ fn a_bell_right_after_the_deadline_is_a_timeout() {
     assert!(!abandoned);
     result.unwrap();
     println!("late result timed out, next result accepted, unmark complete");
+}
+
+#[test]
+fn stopping_removes_the_name_before_the_watcher_exits() {
+    let (_dir, socket) = setup();
+    let path = socket.path.0.clone();
+    // A connected controller that hasn't sent its order keeps the
+    // watcher in read_exact even after the machine has stopped.
+    let _peer = UnixStream::connect(&path).unwrap();
+    let (_tx, rx) = mpsc::sync_channel(1);
+    let name = socket.watch(Weak::new(), 1, rx);
+    drop(name);
+    assert!(!path.exists(), "stopped machine left a run socket");
+    let _next = Socket::bind(path).unwrap();
 }

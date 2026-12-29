@@ -43,7 +43,7 @@ impl Orders {
             let Some(vm) = held.vm.as_mut() else {
                 return Ok(refuse(Refusal::NoMark));
             };
-            if held.jobs || held.ending || held.phase != Phase::Running {
+            if held.jobs.is_some() || held.ending || held.phase != Phase::Running {
                 return Ok(refuse(Refusal::Busy));
             }
             let id = match &order {

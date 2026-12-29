@@ -34,14 +34,18 @@ pub(super) fn can_pause(jobs: bool, marked: bool) -> Result<(), tonic::Status> {
 const CHECK: Duration = Duration::from_millis(20);
 
 pub(super) struct Socket {
-    path: PathBuf,
+    path: Binding,
     listener: UnixListener,
     pub book: File,
 }
 
-impl Drop for Socket {
+// Keep the name with the machine. The worker can end the VMM before
+// the accept thread wakes, and a late thread must never unlink a new run.
+pub(super) struct Binding(PathBuf);
+
+impl Drop for Binding {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -79,7 +83,7 @@ impl Socket {
         );
         let listener = UnixListener::bind(&path).context("cannot bind the run socket")?;
         let socket = Self {
-            path,
+            path: Binding(path),
             listener,
             book,
         };
@@ -87,19 +91,25 @@ impl Socket {
         Ok(socket)
     }
 
-    pub fn watch(self, shared: Weak<Shared>, run: u64, events: Receiver<Event>) {
+    pub fn watch(self, shared: Weak<Shared>, run: u64, events: Receiver<Event>) -> Binding {
         std::thread::spawn(move || {
             let mut machine = Machine { shared, run };
-            if let Err(error) = self.accept(&mut machine, &events) {
+            if let Err(error) = Self::accept(&self.listener, &self.book, &mut machine, &events) {
                 tracing::error!(%error,"the local run ended");
             }
         });
+        self.path
     }
 
-    fn accept(&self, machine: &mut Machine, events: &Receiver<Event>) -> Result<()> {
+    fn accept(
+        listener: &UnixListener,
+        book: &File,
+        machine: &mut Machine,
+        events: &Receiver<Event>,
+    ) -> Result<()> {
         loop {
-            match self.listener.accept() {
-                Ok((peer, _)) => return serve(peer, &self.book, machine, events),
+            match listener.accept() {
+                Ok((peer, _)) => return serve(peer, book, machine, events),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     machine.with(|_| Ok(()))?;
                     std::thread::sleep(Duration::from_millis(100));
@@ -134,7 +144,7 @@ impl Machine {
         };
         ensure!(
             held.run == self.run
-                && held.jobs
+                && held.jobs.is_some()
                 && !held.ending
                 && held.phase == Phase::Running
                 && held.vm.is_some(),
@@ -181,7 +191,7 @@ impl Engine for Machine {
             let (mark, _) = held.mark.as_ref().context("mark gone")?;
             held.vm.as_mut().context("machine gone")?.unmark(mark)?;
             held.mark = None;
-            held.jobs = false;
+            held.jobs = None;
             Ok(())
         })
     }
