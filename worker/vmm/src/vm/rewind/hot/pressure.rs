@@ -88,14 +88,30 @@ fn restore_after_evicting_the_hot_set() {
                         from: Size(at),
                         size: Size(PAGE),
                     };
-                    let err = check_held(g, &reference, &[one], &[at], &[], false).unwrap_err();
+                    let err = check_held(
+                        g,
+                        (&reference, &Default::default()),
+                        &[one],
+                        &[at],
+                        &[],
+                        false,
+                    )
+                    .unwrap_err();
                     assert!(err.to_string().contains("offset 0xfff"));
                     println!("caught 7 skipped evicted page: {err}");
                 }
             }
             let count = h.reset(g, &reference, &runs(), true, release).unwrap();
             assert_eq!(count + h.hot.len() as u64, 1024);
-            check_held(g, &reference, &runs(), &h.hot, &[], false).unwrap();
+            check_held(
+                g,
+                (&reference, &Default::default()),
+                &runs(),
+                &h.hot,
+                &[],
+                false,
+            )
+            .unwrap();
             let mut all = vec![0; size as usize];
             g.read_slice(&mut all, GuestAddress(0)).unwrap();
             assert!(all == reference);

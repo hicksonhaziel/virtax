@@ -51,7 +51,9 @@ impl Orders {
                     if held.mark.is_some() {
                         return Ok(refuse(Refusal::Busy));
                     }
-                    let mark = vm.mark().map_err(failed)?;
+                    let mark = vm
+                        .mark_configured(every.is_some(), Fault::None, || Ok(()))
+                        .map_err(failed)?;
                     let answer = RewindAnswer {
                         mark: mark.id(),
                         ram_sha256: mark.digest.clone(),

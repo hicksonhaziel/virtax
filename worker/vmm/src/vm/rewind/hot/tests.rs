@@ -98,7 +98,9 @@ fn hot_faults_must_be_visible_before_resume() {
     }
     assert_eq!(h.hot.len(), 11);
     let held: Vec<_> = h.hot.iter().map(|at| pages(at / PAGE, 1)).collect();
-    let check = |hot: &[u64], runs: &[Pages]| check_held(&g, &reference, runs, hot, &[], false);
+    let check = |hot: &[u64], runs: &[Pages]| {
+        check_held(&g, (&reference, &Default::default()), runs, hot, &[], false)
+    };
     check(&h.hot, &held).unwrap();
     let at = h.hot[1];
     let addr = GuestAddress(at);
@@ -146,4 +148,64 @@ fn hot_faults_must_be_visible_before_resume() {
     );
     h.limit = h.hot.len() - 1;
     println!("caught 10: {}", h.validate().unwrap_err());
+}
+
+#[test]
+fn sparse_marks_sample_only_released_pages() {
+    use super::super::reference::Cache;
+    let size = 16 << 20;
+    let guest = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size)]).unwrap();
+    let clock = 1024 * PAGE;
+    guest.write_obj(83u8, GuestAddress(clock)).unwrap();
+    let cache = Cache::sparse(&guest, size as u64, [clock + 1, clock + 1].into_iter()).unwrap();
+    assert_eq!(cache.count(), 1);
+    let mut h = History {
+        cache,
+        ..Default::default()
+    };
+    for round in 1..=12 {
+        guest
+            .write_slice(&[0x77; 12 * 4096], GuestAddress(0))
+            .unwrap();
+        let released = h
+            .reset(&guest, &[], &[pages(0, 12)], true, |first, n| {
+                for i in first..first + n {
+                    guest.write_slice(&[i as u8; 4096], GuestAddress(i * PAGE))?;
+                }
+                Ok(n)
+            })
+            .unwrap();
+        if round <= 3 {
+            assert_eq!(released, 12);
+        } else {
+            assert!(released < 12);
+        }
+        assert_eq!(released + h.hot.len() as u64, 12);
+        assert!(h.cache.count() <= 13);
+        for n in 0..12 {
+            assert_eq!(
+                guest.read_obj::<u8>(GuestAddress(n * PAGE + 4095)).unwrap(),
+                n as u8
+            );
+        }
+        let held: Vec<_> = h.hot.iter().map(|at| pages(at / PAGE, 1)).collect();
+        check_held(&guest, (&[], &h.cache), &held, &h.hot, &[], false).unwrap();
+    }
+    assert_eq!(h.cache.page(&[], clock).unwrap()[0], 83);
+    let at = h.hot[0];
+    guest.write_obj(0xffu8, GuestAddress(at)).unwrap();
+    let err = check_held(
+        &guest,
+        (&[], &h.cache),
+        &[pages(at / PAGE, 1)],
+        &[at],
+        &[],
+        false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("offset 0x0"));
+    println!(
+        "16 MiB sparse mark: 1 clock page, {} references after 12 returns, altered byte refused",
+        h.cache.count()
+    );
 }

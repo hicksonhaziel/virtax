@@ -75,12 +75,17 @@ pub(super) fn processor(cpu: &VcpuFd, state: &saved::Processor) -> anyhow::Resul
 
 /// KVM takes a writable reference when it restores an enabled pvclock
 /// address. That can create a private page without changing a byte.
-pub(super) fn ownership(vm: &Vm, mark: &Mark, hot: &[u64], clocks: bool) -> anyhow::Result<()> {
+pub(super) fn ownership(
+    vm: &Vm,
+    mark: &Mark,
+    history: &super::hot::History,
+    clocks: bool,
+) -> anyhow::Result<()> {
     check_held(
         &vm.maker.guest,
-        &mark.bytes,
+        (&mark.bytes, &history.cache),
         &mark.control.holds(&mark.top)??,
-        hot,
+        &history.hot,
         &mark.state.processors,
         clocks,
     )
@@ -88,7 +93,7 @@ pub(super) fn ownership(vm: &Vm, mark: &Mark, hot: &[u64], clocks: bool) -> anyh
 
 pub(super) fn check_held(
     guest: &vm_memory::GuestMemoryMmap,
-    reference: &[u8],
+    (reference, cache): (&[u8], &super::reference::Cache),
     held: &[virtax_host_module::Pages],
     hot: &[u64],
     processors: &[saved::Processor],
@@ -111,7 +116,7 @@ pub(super) fn check_held(
             _ => {}
         }
     }
-    let ram = arch::ram(reference.len() as u64);
+    let ram = arch::ram(reference.len().max(cache.size) as u64);
     let mut retained = 0;
     for run in held {
         for offset in (run.from.0..run.from.0 + run.size.0).step_by(4096) {
@@ -121,10 +126,7 @@ pub(super) fn check_held(
                 .context("held offset outside RAM")?;
             let gpa = part.at + (offset - part.offset);
             let page = gpa / PAGE;
-            let start = usize::try_from(offset)?;
-            let want = reference
-                .get(start..start + 4096)
-                .context("no marked page")?;
+            let want = cache.page(reference, offset)?;
             let mut actual = [0; 4096];
             guest.read_slice(&mut actual, GuestAddress(gpa))?;
             let kept = hot.binary_search(&offset).is_ok();

@@ -16,6 +16,7 @@ mod disk;
 pub use disk::Disk;
 mod hot;
 mod prove;
+mod reference;
 pub use hot::Policy;
 
 const PAGE: u64 = 4096;
@@ -80,7 +81,9 @@ impl Mark {
     /// Use one release policy for this mark. Reset any previous training.
     pub fn set_policy(&mut self, policy: Policy) {
         let mut history = lock(&self.history);
+        let cache = std::mem::take(&mut history.cache);
         *history = hot::History::default();
+        history.cache = cache;
         history.policy = policy;
     }
 
@@ -214,13 +217,22 @@ impl Vm {
         fault: Fault,
         publish: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<Mark> {
+        self.mark_configured(true, fault, publish)
+    }
+
+    pub(crate) fn mark_configured(
+        &mut self,
+        prove: bool,
+        fault: Fault,
+        publish: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Mark> {
         self.unmarked()?;
         self.lab_memory()?;
         let control = Control::open()?;
         ensure!(!self.is_parked(), "cannot mark a paused machine");
         self.module.as_mut().context("no memory")?.active = true;
         let mut ordered = false;
-        let result = self.capture(control, fault, &mut ordered, publish);
+        let result = self.capture(control, prove, fault, &mut ordered, publish);
         // An order can have reached storage even if its answer was lost.
         // Never resume a writable machine with an ambiguous disk boundary.
         if result.is_err() && !ordered {
@@ -237,6 +249,7 @@ impl Vm {
     fn capture(
         &mut self,
         control: Control,
+        prove: bool,
         fault: Fault,
         ordered: &mut bool,
         publish: impl FnOnce() -> anyhow::Result<()>,
@@ -276,19 +289,29 @@ impl Vm {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let top = MemoryLayerName::try_from(format!("rewind-{}-{id}", std::process::id()))?;
-        // Keep a byte reference for first-difference reports. All fallible
-        // reads precede freeze, so a failed capture leaves no partial mark.
-        let mut bytes = vec![0; usize::try_from(self.size)?];
-        for part in arch::ram(self.size) {
-            let start = usize::try_from(part.offset)?;
-            self.maker.guest.read_slice(
-                &mut bytes[start..start + usize::try_from(part.size)?],
-                GuestAddress(part.at),
-            )?;
-        }
+        let mut bytes = Vec::new();
         let mut digest = String::new();
-        for byte in Sha256::digest(&bytes) {
-            write!(digest, "{byte:02x}")?;
+        let mut history = hot::History::default();
+        if prove {
+            bytes.resize(self.size.try_into()?, 0);
+            for part in arch::ram(self.size) {
+                let start = usize::try_from(part.offset)?;
+                self.maker.guest.read_slice(
+                    &mut bytes[start..start + usize::try_from(part.size)?],
+                    GuestAddress(part.at),
+                )?;
+            }
+            for byte in Sha256::digest(&bytes) {
+                write!(digest, "{byte:02x}")?;
+            }
+        } else {
+            let clocks = state
+                .processors
+                .iter()
+                .flat_map(|cpu| &cpu.msrs)
+                .filter(|m| matches!(m.index, 0x12 | 0x4b56_4d01) && m.data & 1 != 0)
+                .map(|m| m.data);
+            history.cache = reference::Cache::sparse(&self.maker.guest, self.size, clocks)?;
         }
         let frozen = control.freeze(&before.region, &top)??;
         ensure!(frozen.chain.own == top, "wrong writable layer after freeze");
@@ -306,7 +329,7 @@ impl Vm {
             .map_err(|lost| anyhow::anyhow!("lost devices: {lost:?}"))?;
         let time = lock(&self.still).take().context("no saved clock")?;
         let mark = Mark {
-            history: Mutex::default(),
+            history: Mutex::new(history),
             owner: Arc::downgrade(&self.vm),
             control,
             region: before.region,
@@ -459,6 +482,10 @@ impl Vm {
             !self.is_parked() || self.fallen().is_some(),
             "previous operation left the machine parked"
         );
+        ensure!(
+            !full || !mark.bytes.is_empty(),
+            "full verification requires a mark made with --prove"
+        );
         let mut steps = Taken::new();
         let mut last = Instant::now();
         let mut step = |name: &str| {
@@ -558,7 +585,7 @@ impl Vm {
                 "writable pages remain after release"
             );
         } else {
-            prove::ownership(self, mark, hot, false)?;
+            prove::ownership(self, mark, &history, false)?;
         }
         step("hash");
         self.devices(mark, fault)?;
@@ -585,7 +612,7 @@ impl Vm {
             let old = self.maker.guest.read_obj::<u8>(at)?;
             self.maker.guest.write_obj(old ^ 1, at)?;
         }
-        prove::ownership(self, mark, hot, true)?;
+        prove::ownership(self, mark, &history, true)?;
         if full {
             prove::ram(self, mark, "processor restore")?;
         }

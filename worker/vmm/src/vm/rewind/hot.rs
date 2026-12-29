@@ -16,6 +16,7 @@ pub enum Policy {
 
 #[derive(Default)]
 pub(super) struct History {
+    pub(super) cache: super::reference::Cache,
     pub policy: Policy,
     recent: Vec<u8>,
     pub hot: Vec<u64>,
@@ -95,6 +96,11 @@ impl History {
         release: impl Fn(u64, u64) -> anyhow::Result<u64>,
     ) -> anyhow::Result<u64> {
         ensure!(quiet, "device active before memory restore");
+        let size = if reference.is_empty() {
+            self.cache.size
+        } else {
+            reference.len()
+        };
         let mut previous = 0;
         for run in runs {
             let end = run
@@ -106,14 +112,19 @@ impl History {
                 run.from.0 >= previous
                     && run.from.0.is_multiple_of(PAGE)
                     && run.size.0.is_multiple_of(PAGE)
-                    && end <= reference.len() as u64,
+                    && end <= size as u64,
                 "invalid held range"
             );
             previous = end;
         }
         if self.policy == Policy::Hot {
-            self.select(runs, reference.len() / 4096)?;
+            self.select(runs, size / 4096)?;
         }
+        let first = if reference.is_empty() {
+            self.cache.select(&mut self.hot)
+        } else {
+            Vec::new()
+        };
         self.calls = 0;
         let mut released = 0;
         let mut copied = 0;
@@ -129,7 +140,7 @@ impl History {
             }
             Ok(())
         };
-        let ram = arch::ram(reference.len() as u64);
+        let ram = arch::ram(size as u64);
         for run in runs {
             let mut from = run.from.0;
             let end = from + run.size.0;
@@ -141,14 +152,14 @@ impl History {
                     .find(|p| (p.offset..p.offset + p.size).contains(&offset))
                     .context("retained page outside RAM")?;
                 let at = GuestAddress(part.at + (offset - part.offset));
-                let i = usize::try_from(offset)?;
-                guest.write_slice(&reference[i..i + 4096], at)?;
+                guest.write_slice(self.cache.page(reference, offset)?, at)?;
                 copied += 1;
                 from = offset + PAGE;
             }
             drop_range(from, end)?;
         }
         ensure!(copied == self.hot.len(), "retained page no longer private");
+        self.cache.learn(guest, first)?;
         Ok(released)
     }
 }
