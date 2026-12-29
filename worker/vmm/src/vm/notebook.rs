@@ -38,7 +38,7 @@ impl Event {
     }
 }
 
-pub(super) fn signal(sender: &Sender, kind: Kind) {
+pub(crate) fn signal(sender: &Sender, kind: Kind) {
     // The queue holds more than one event so a duplicate remains visible
     // even when a guest floods the port. Fall state is also latched by Gate.
     let _ = sender.try_send(Event {

@@ -1,0 +1,277 @@
+//! A single local run order owns a mark. Never hold the machine lock
+//! while waiting for a guest event. Only exchange jobs at a park barrier.
+use super::{Held, Holding, Phase, Shared, lock};
+use crate::vm::{
+    arch,
+    notebook::{Event, Kind},
+    rewind::Fault,
+};
+use anyhow::{Context, Result, ensure};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::{
+    Weak,
+    mpsc::{Receiver, RecvTimeoutError},
+};
+use std::time::{Duration, Instant};
+
+pub(super) fn can_pause(jobs: bool, marked: bool) -> Result<(), tonic::Status> {
+    if jobs || marked {
+        return Err(tonic::Status::failed_precondition("unmark before pausing"));
+    }
+    Ok(())
+}
+
+const CHECK: Duration = Duration::from_millis(20);
+
+pub(super) struct Socket {
+    path: PathBuf,
+    listener: UnixListener,
+    pub book: File,
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Socket {
+    pub fn bind(path: PathBuf) -> Result<Self> {
+        // SAFETY: fixed name. Take ownership only on success.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"virtax-jobs".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: a fresh descriptor.
+        let book = unsafe { File::from_raw_fd(fd) };
+        book.set_len(arch::NOTEBOOK_SIZE)?;
+        // SAFETY: live file and integer argument. Guest mappings must never shrink.
+        if unsafe {
+            libc::fcntl(
+                fd,
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        use std::os::unix::fs::MetadataExt;
+        let dir = path.parent().context("missing run directory")?.metadata()?;
+        ensure!(
+            dir.mode() & 0o077 == 0,
+            "use a private directory for rewind orders"
+        );
+        let listener = UnixListener::bind(&path).context("cannot bind the run socket")?;
+        let socket = Self {
+            path,
+            listener,
+            book,
+        };
+        socket.listener.set_nonblocking(true)?;
+        Ok(socket)
+    }
+
+    pub fn watch(self, shared: Weak<Shared>, run: u64, events: Receiver<Event>) {
+        std::thread::spawn(move || {
+            let mut machine = Machine { shared, run };
+            if let Err(error) = self.accept(&mut machine, &events) {
+                tracing::error!(%error,"the local run ended");
+            }
+        });
+    }
+
+    fn accept(&self, machine: &mut Machine, events: &Receiver<Event>) -> Result<()> {
+        loop {
+            match self.listener.accept() {
+                Ok((peer, _)) => return serve(peer, &self.book, machine, events),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    machine.with(|_| Ok(()))?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+trait Engine {
+    fn boundary(
+        &mut self,
+        first: bool,
+        period: u64,
+        ready: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()>;
+    fn finish(&mut self) -> Result<()>;
+    fn abandon(&mut self);
+}
+
+struct Machine {
+    shared: Weak<Shared>,
+    run: u64,
+}
+impl Machine {
+    fn with(&self, action: impl FnOnce(&mut Held) -> Result<()>) -> Result<()> {
+        let shared = self.shared.upgrade().context("VMM ended")?;
+        let mut holding = lock(&shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            anyhow::bail!("machine deleted")
+        };
+        ensure!(
+            held.run == self.run
+                && held.jobs
+                && !held.ending
+                && held.phase == Phase::Running
+                && held.vm.is_some(),
+            "machine stopped"
+        );
+        action(held)
+    }
+}
+
+impl Engine for Machine {
+    fn boundary(
+        &mut self,
+        first: bool,
+        period: u64,
+        ready: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()> {
+        self.with(|held| {
+            let vm = held.vm.as_mut().context("machine gone")?;
+            if first {
+                ensure!(held.mark.is_none(), "machine already marked");
+                let mark = vm.mark_configured(period != 0, Fault::None, || ready(false))?;
+                held.mark = Some((mark, 0));
+            } else {
+                let (mark, n) = held.mark.as_mut().context("mark gone")?;
+                let full = period != 0 && (*n + 1).is_multiple_of(period);
+                let report = vm.rewind_before(mark, full, ready)?;
+                *n += 1;
+                tracing::info!(
+                    job = *n,
+                    full,
+                    kept = report.retained,
+                    released = report.released,
+                    "job rewound"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.with(|held| {
+            let (mark, _) = held.mark.as_ref().context("mark gone")?;
+            held.vm.as_mut().context("machine gone")?.unmark(mark)?;
+            held.mark = None;
+            held.jobs = false;
+            Ok(())
+        })
+    }
+
+    fn abandon(&mut self) {
+        // Keep the run reserved and refuse capture or resume. Stop/delete
+        // can still drop it, including after a failed restore.
+        let _ = self.with(|held| {
+            let vm = held.vm.as_ref().context("machine gone")?;
+            if !vm.is_parked() {
+                let _ = vm.pause();
+            }
+            Ok(())
+        });
+    }
+}
+
+fn serve(
+    mut peer: UnixStream,
+    book: &File,
+    engine: &mut impl Engine,
+    events: &Receiver<Event>,
+) -> Result<()> {
+    let result = drive(&mut peer, book, engine, events);
+    if result.is_err() {
+        engine.abandon();
+    }
+    result
+}
+
+fn drive(
+    peer: &mut UnixStream,
+    book: &File,
+    engine: &mut impl Engine,
+    events: &Receiver<Event>,
+) -> Result<()> {
+    peer.set_nonblocking(false)?;
+    peer.set_read_timeout(Some(Duration::from_secs(30)))?;
+    peer.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut order = [0; 12];
+    peer.read_exact(&mut order)?;
+    ensure!(&order[..4] == b"RUN3", "wrong run order");
+    let period = u64::from_le_bytes(order[4..].try_into()?);
+    // The local host opens this sealed file via its socket peer's pid.
+    peer.write_all(&book.as_raw_fd().to_le_bytes())?;
+    let mut first = true;
+    let mut ms = 180_000u32;
+    while ms != 0 {
+        let until = Instant::now() + Duration::from_millis(ms.into());
+        let event = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match events.recv_timeout(left.min(CHECK)) {
+                Ok(event) => {
+                    event.coordinator()?;
+                    break Some(event.kind);
+                }
+                Err(RecvTimeoutError::Disconnected) => anyhow::bail!("guest stopped"),
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut fd = libc::pollfd {
+                        fd: peer.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one valid descriptor, no wait. Any early
+                    // data or EOF violates the request/reply order.
+                    let n = unsafe { libc::poll(&raw mut fd, 1, 0) };
+                    ensure!(n == 0, "controller disconnected or spoke out of turn");
+                    if Instant::now() >= until {
+                        break None;
+                    }
+                }
+            }
+        };
+        if first {
+            ensure!(event == Some(Kind::Mark), "expected a mark bell");
+        }
+        engine.boundary(first, period, |fell| {
+            let extra = events.try_iter().count();
+            let signal = match (fell, extra, event) {
+                (true, _, _) => b'F',
+                (false, 0, Some(Kind::Mark)) if first => b'M',
+                (false, 0, Some(Kind::Result)) => b'B',
+                (false, 0, None) => b'T',
+                _ => anyhow::bail!("invalid or duplicate bell"),
+            };
+            peer.write_all(&[signal])?;
+            let mut bytes = [0; 4];
+            peer.read_exact(&mut bytes)?;
+            ms = u32::from_le_bytes(bytes);
+            ensure!(ms <= 3_600_000, "job longer than one hour");
+            Ok(())
+        })?;
+        first = false;
+    }
+    engine.finish()?;
+    peer.write_all(b"U")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

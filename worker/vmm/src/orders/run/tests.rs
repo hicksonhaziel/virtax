@@ -1,0 +1,191 @@
+use super::*;
+use crate::vm::notebook::signal;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::sync::mpsc;
+use std::thread;
+
+#[derive(Default)]
+struct Fake {
+    kill: Option<std::process::Child>,
+    marked: bool,
+    parked: bool,
+    abandoned: bool,
+    rewinds: usize,
+}
+impl Engine for Fake {
+    fn boundary(
+        &mut self,
+        first: bool,
+        period: u64,
+        ready: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()> {
+        assert_eq!(period, 7);
+        assert_eq!(first, !self.marked);
+        self.marked = true;
+        let refusal = can_pause(true, self.marked).unwrap_err();
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        self.parked = true;
+        if !first {
+            self.rewinds += 1;
+        }
+        ready(false)?;
+        self.parked = false;
+        if let Some(host) = self.kill.as_mut() {
+            host.kill()?;
+            assert!(!host.wait()?.success());
+        }
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<()> {
+        assert!(self.marked && !self.parked);
+        self.marked = false;
+        can_pause(false, self.marked)?;
+        Ok(())
+    }
+    fn abandon(&mut self) {
+        self.parked = true;
+        self.abandoned = true;
+    }
+}
+
+fn setup() -> (tempfile::TempDir, Socket) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = Socket::bind(dir.path().join("jobs")).unwrap();
+    (dir, socket)
+}
+
+#[test]
+fn each_boot_has_a_different_book() {
+    let (_a, a) = setup();
+    let (_b, b) = setup();
+    let identity = |f: &File| {
+        let meta = f.metadata().unwrap();
+        (meta.dev(), meta.ino())
+    };
+    assert_ne!(identity(&a.book), identity(&b.book));
+    assert_eq!(identity(&a.book), identity(&a.book.try_clone().unwrap()));
+    assert!(a.book.set_len(0).is_err());
+}
+
+fn run(drop_host: bool, duplicate: bool) {
+    let (_dir, socket) = setup();
+    let (tx, rx) = mpsc::sync_channel(8);
+    let mut host = UnixStream::connect(&socket.path).unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (peer, _) = socket.listener.accept().unwrap();
+    let fd = socket.book.as_raw_fd();
+    let handle = thread::spawn(move || {
+        let mut engine = Fake::default();
+        let result = serve(peer, &socket.book, &mut engine, &rx);
+        (engine, result)
+    });
+    host.write_all(b"RUN3").unwrap();
+    host.write_all(&7u64.to_le_bytes()).unwrap();
+    let mut file = [0; 4];
+    host.read_exact(&mut file).unwrap();
+    assert_eq!(i32::from_le_bytes(file), fd);
+    signal(&tx, Kind::Mark);
+    let mut event = [0];
+    host.read_exact(&mut event).unwrap();
+    assert_eq!(&event, b"M");
+    if duplicate {
+        signal(&tx, Kind::Result);
+        signal(&tx, Kind::Result);
+    }
+    host.write_all(&10000u32.to_le_bytes()).unwrap();
+    if !drop_host && !duplicate {
+        for i in 1..=100 {
+            signal(&tx, Kind::Result);
+            host.read_exact(&mut event).unwrap();
+            assert_eq!(&event, b"B");
+            let next = if i == 100 { 0u32 } else { 10000 };
+            host.write_all(&next.to_le_bytes()).unwrap();
+        }
+        host.read_exact(&mut event).unwrap();
+        assert_eq!(&event, b"U");
+    }
+    drop(host);
+    let (engine, result) = handle.join().unwrap();
+    if drop_host || duplicate {
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains(if duplicate {
+                "duplicate"
+            } else {
+                "disconnected"
+            }),
+            "{message}"
+        );
+        assert!(engine.parked && engine.marked && engine.abandoned);
+        println!("parked after {message}");
+    } else {
+        result.unwrap();
+        assert_eq!(engine.rewinds, 100);
+        assert!(!engine.marked && !engine.parked && !engine.abandoned);
+        println!("100 parked exchanges, 100 fake rewinds, capture guard refused until unmark");
+    }
+}
+
+#[test]
+fn one_rewind_per_command() {
+    run(false, false);
+}
+#[test]
+fn losing_the_host_parks_the_guest() {
+    run(true, false);
+}
+#[test]
+fn two_bells_do_not_buy_a_second_job() {
+    run(false, true);
+}
+
+#[test]
+#[ignore = "needs MULLIGAN_HOST, a local command runner"]
+fn kill_the_controller_while_the_first_job_is_running() {
+    use std::os::unix::fs::FileExt;
+    use std::process::Command;
+    let (_dir, socket) = setup();
+    let (tx, rx) = mpsc::sync_channel(8);
+    let mut engine = Fake {
+        kill: Some(
+            Command::new(std::env::var_os("MULLIGAN_HOST").unwrap())
+                .arg("run")
+                .arg("--socket")
+                .arg(&socket.path)
+                .args(["--prove", "7", "--", "never-run"])
+                .spawn()
+                .unwrap(),
+        ),
+        ..Fake::default()
+    };
+    socket.listener.set_nonblocking(false).unwrap();
+    let (peer, _) = socket.listener.accept().unwrap();
+    let file = socket.book.try_clone().unwrap();
+    let guest = thread::spawn(move || {
+        let mut magic = [0; 8];
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            file.read_exact_at(&mut magic, 0).unwrap();
+            if &magic == b"MULLIGAN" {
+                break;
+            }
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        file.write_all_at(&1u64.to_le_bytes(), 128).unwrap();
+        signal(&tx, Kind::Mark);
+        tx
+    });
+    let err = serve(peer, &socket.book, &mut engine, &rx).unwrap_err();
+    let _tx = guest.join().unwrap();
+    assert!(err.to_string().contains("disconnected"), "{err}");
+    assert!(engine.marked && engine.abandoned && engine.parked);
+    let mut epoch = [0; 8];
+    socket.book.read_exact_at(&mut epoch, 64).unwrap();
+    assert_eq!(u64::from_le_bytes(epoch), 1);
+    let path = socket.path.clone();
+    drop(socket);
+    assert!(!path.exists());
+    println!("host killed at epoch 1, fake machine parked, endpoint removed");
+}

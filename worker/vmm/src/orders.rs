@@ -75,10 +75,14 @@ where
 
 #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
 mod rewind;
+#[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+mod run;
 
 struct Held {
     #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
     mark: Option<(crate::vm::rewind::Mark, u64)>,
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    jobs: bool,
     machine: Machine,
     fittings: Fittings,
     phase: Phase,
@@ -822,6 +826,34 @@ impl Shared {
             endings,
         };
         let start = if paused { Vm::start_paused } else { Vm::start };
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+        if let Some(virtax_storage::rewind::Profile::Commands(path)) =
+            virtax_storage::rewind::profile(&held.machine.id)?
+        {
+            anyhow::ensure!(
+                !paused && state.is_none(),
+                "a command machine needs a fresh boot"
+            );
+            let mut fittings = held.fittings.clone();
+            let crate::fitting::Boot::Kernel { command_line, .. } = &mut fittings.boot else {
+                anyhow::bail!("boot a command machine directly from a kernel");
+            };
+            anyhow::ensure!(
+                held.machine.nets.is_empty(),
+                "remove network devices before running jobs"
+            );
+            command_line.push_str(" mulligan.commands=3");
+            let setup = Setup {
+                fittings: &fittings,
+                ..setup
+            };
+            let socket = run::Socket::bind(path)?;
+            let (vm, events) = Vm::start_notebook(setup, socket.book.try_clone()?)?;
+            self.install(held, vm, ended);
+            held.jobs = true;
+            socket.watch(Arc::downgrade(self), held.run, events);
+            return Ok(());
+        }
         let vm = match state {
             None => start(setup, Beginning::Boot)?,
             Some(saved) => {
@@ -937,6 +969,7 @@ impl Shared {
         #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
         {
             held.mark = None;
+            held.jobs = false;
         }
         held.vm = Some(vm);
         held.run = run;
@@ -1303,6 +1336,8 @@ impl vmm_server::Vmm for Orders {
             let held = Held {
                 #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
                 mark: None,
+                #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+                jobs: false,
                 machine,
                 fittings,
                 phase: Phase::Stopped,
@@ -1608,9 +1643,7 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             };
             #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
-            if held.mark.is_some() {
-                return Err(Status::failed_precondition("unmark before pausing"));
-            }
+            run::can_pause(held.jobs, held.mark.is_some())?;
             // A processor whose thread ended leaves the machine ending: its
             // state is never taken, and it runs on as before until its end
             // stops or restarts it.
