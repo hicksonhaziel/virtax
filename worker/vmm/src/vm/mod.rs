@@ -1679,6 +1679,31 @@ impl Vm {
         Ok(built)
     }
 
+    fn prepare_carried(setup: Setup<'_>, state: &saved::State) -> anyhow::Result<Built> {
+        let shape = Shape::of_state(state)?;
+        fits(state, shape.room.cpus, setup.memory)?;
+        let differing = Differing::of(setup.machine, state);
+        let kept = differing.kept(setup.machine);
+        let setup = Setup {
+            machine: &kept,
+            ..setup
+        };
+        let mut built = Built::make(setup, shape, false)?;
+        for device in &differing.standing_in {
+            tracing::warn!(kind = ?device.kind(), name = %device.name, "the state has a device the machine no longer has, as a state kept while its unplug was under way: a device that does nothing stands in for it until it is taken away");
+            built.maker.add(
+                Label {
+                    kind: device.kind(),
+                    name: device.name.clone(),
+                },
+                Box::new(virtio::stand_in::StandIn::of(device)?),
+            )?;
+        }
+        comeback::carried(&built.guest)?;
+        built.set(state)?;
+        Ok(built)
+    }
+
     fn start_as(
         setup: Setup<'_>,
         beginning: Beginning<'_>,
@@ -1690,27 +1715,7 @@ impl Vm {
                 built.finish(wanted, How::Booted)
             }
             Beginning::Carry(state) => {
-                let shape = Shape::of_state(state)?;
-                fits(state, shape.room.cpus, setup.memory)?;
-                let differing = Differing::of(setup.machine, state);
-                let kept = differing.kept(setup.machine);
-                let setup = Setup {
-                    machine: &kept,
-                    ..setup
-                };
-                let mut built = Built::make(setup, shape, false)?;
-                for device in &differing.standing_in {
-                    tracing::warn!(kind = ?device.kind(), name = %device.name, "the state has a device the machine no longer has, as a state kept while its unplug was under way: a device that does nothing stands in for it until it is taken away");
-                    built.maker.add(
-                        Label {
-                            kind: device.kind(),
-                            name: device.name.clone(),
-                        },
-                        Box::new(virtio::stand_in::StandIn::of(device)?),
-                    )?;
-                }
-                comeback::carried(&built.guest)?;
-                built.set(state)?;
+                let built = Self::prepare_carried(setup, state)?;
                 built.finish(wanted, How::Carried)
             }
         }

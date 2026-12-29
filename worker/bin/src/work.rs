@@ -11013,6 +11013,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             );
         }
         self.shared.may_run_here(id, &wanted.shape.nets)?;
+        if let Some(point) = &wanted.from {
+            virtax_storage::rewind::inherit(&id.0, &point.0)?;
+        }
         let seen = Instant::now();
         let mut waits = LastWaits::default();
         let mut adopted = None;

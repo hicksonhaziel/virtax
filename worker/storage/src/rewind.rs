@@ -7,6 +7,8 @@ use virtax_machine::MachineId;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Profile {
     Manual,
+    Source,
+    Fork(PathBuf),
     Commands(PathBuf),
 }
 
@@ -22,6 +24,46 @@ pub fn profile(machine: &MachineId) -> io::Result<Option<(Profile, usize)>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
         Ok(text) => parse(&path, &text).map(Some),
+    }
+}
+
+/// A fork starts before the SDK returns its ID. Only a point explicitly
+/// selected by the local administrator may pass on a setting. The hard
+/// link publishes it atomically before the worker opens any volumes.
+pub fn inherit(machine: &str, point: &str) -> io::Result<()> {
+    let Some(root) = std::env::var_os("VIRTAX_REWIND_DIR") else {
+        return Ok(());
+    };
+    select(Path::new(&root), machine, point)
+}
+
+fn select(root: &Path, machine: &str, point: &str) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !machine.starts_with("mch_") || !point.starts_with("pnt_") {
+        return Ok(());
+    }
+    let (Some(source), Some(dest)) = (setting(root, point), setting(root, machine)) else {
+        return Ok(());
+    };
+    let text = match std::fs::read_to_string(&source) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    if !matches!(parse(&source, &text)?.0, Profile::Fork(_)) {
+        return Err(io::Error::other("only a fork setting can follow a point"));
+    }
+    match std::fs::hard_link(&source, &dest) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let a = source.metadata()?;
+            let b = dest.metadata()?;
+            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                return Err(io::Error::other(
+                    "the machine already has a different setting",
+                ));
+            }
+            Ok(())
+        }
+        other => other,
     }
 }
 
@@ -49,9 +91,11 @@ fn parse(path: &Path, text: &str) -> io::Result<(Profile, usize)> {
         .ok_or_else(|| io::Error::other("expected a positive scratch page limit"))?;
     let profile = match name {
         "manual" => Ok(Profile::Manual),
+        "source" => Ok(Profile::Source),
+        "fork" => Ok(Profile::Fork(path.with_extension("run"))),
         "commands" => Ok(Profile::Commands(path.with_extension("run"))),
         _ => Err(io::Error::other(
-            "expected manual or commands in the rewind setting",
+            "expected manual, source, fork or commands in the rewind setting",
         )),
     }?;
     Ok((profile, pages))
@@ -60,6 +104,32 @@ fn parse(path: &Path, text: &str) -> io::Result<(Profile, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_selected_point_gives_each_fork_its_own_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let point = root.join("pnt_one");
+        let a = root.join("mch_a");
+        select(root, "mch_a", "pnt_one").unwrap();
+        assert!(!a.exists());
+        std::fs::write(&point, "commands").unwrap();
+        assert!(select(root, "mch_a", "pnt_one").is_err());
+        std::fs::write(&point, "fork 32").unwrap();
+        for id in ["mch_a", "mch_a", "mch_b"] {
+            select(root, id, "pnt_one").unwrap();
+            let path = root.join(id);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                parse(&path, &text).unwrap(),
+                (Profile::Fork(path.with_extension("run")), 32)
+            );
+        }
+        std::fs::write(root.join("mch_c"), "manual").unwrap();
+        assert!(select(root, "mch_c", "pnt_one").is_err());
+        std::fs::remove_file(point).unwrap();
+        assert_eq!(std::fs::read_to_string(a).unwrap(), "fork 32");
+    }
+
     #[test]
     fn one_machine_one_setting() {
         let root = Path::new("/run/virtax/rewind");

@@ -82,7 +82,22 @@ impl Vm {
     /// Only the local opt-in controller supplies this descriptor. The
     /// notebook never enters GuestMemoryMmap, vhost or the module chain.
     pub fn start_notebook(setup: Setup<'_>, file: File) -> anyhow::Result<(Self, Receiver<Event>)> {
-        let mut built = Self::prepare_boot(setup)?;
+        Self::with_book(Self::prepare_boot(setup)?, How::Booted, file)
+    }
+
+    pub(crate) fn carry_notebook(
+        setup: Setup<'_>,
+        state: &super::saved::State,
+        file: File,
+    ) -> anyhow::Result<(Self, Receiver<Event>)> {
+        Self::with_book(Self::prepare_carried(setup, state)?, How::Carried, file)
+    }
+
+    fn with_book(
+        mut built: super::Built,
+        how: How,
+        file: File,
+    ) -> anyhow::Result<(Self, Receiver<Event>)> {
         let memory = mapping(file)?;
         // Leave the optional assets slot free even without a pmem device.
         let slot = u32::try_from(built.guest.iter().count() + 1)?;
@@ -108,7 +123,7 @@ impl Vm {
         unsafe {
             built.vm.set_user_memory_region(entry)?;
         }
-        let mut vm = built.finish(Wanted::Run, How::Booted)?;
+        let mut vm = built.finish(Wanted::Run, how)?;
         vm._notebook = Some(memory);
         Ok((vm, rx))
     }

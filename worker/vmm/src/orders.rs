@@ -827,28 +827,48 @@ impl Shared {
         };
         let start = if paused { Vm::start_paused } else { Vm::start };
         #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
-        if let Some((virtax_storage::rewind::Profile::Commands(path), _)) =
-            virtax_storage::rewind::profile(&held.machine.id)?
+        if let Some((profile, _)) = virtax_storage::rewind::profile(&held.machine.id)?
+            && !matches!(profile, virtax_storage::rewind::Profile::Manual)
         {
+            use virtax_storage::rewind::Profile;
             anyhow::ensure!(
-                !paused && state.is_none(),
-                "a command machine needs a fresh boot"
+                !paused && held.machine.nets.is_empty(),
+                "run jobs on an isolated running machine"
             );
             let mut fittings = held.fittings.clone();
             let crate::fitting::Boot::Kernel { command_line, .. } = &mut fittings.boot else {
                 anyhow::bail!("boot a command machine directly from a kernel");
             };
-            anyhow::ensure!(
-                held.machine.nets.is_empty(),
-                "remove network devices before running jobs"
-            );
             run::configure_boot(command_line);
             let setup = Setup {
                 fittings: &fittings,
                 ..setup
             };
-            let socket = run::Socket::bind(path)?;
-            let (vm, events) = Vm::start_notebook(setup, socket.book.try_clone()?)?;
+            // A prepared parent waits before opening the notebook. Nothing
+            // outside normal guest RAM is captured in the source point.
+            let (socket, vm, events) = match (profile, state) {
+                (Profile::Source, None) => {
+                    let vm = Vm::start(setup, Beginning::Boot)?;
+                    self.install(held, vm, ended);
+                    return Ok(());
+                }
+                (Profile::Commands(path), None) => {
+                    let socket = run::Socket::bind(path)?;
+                    let (vm, events) = Vm::start_notebook(setup, socket.book.try_clone()?)?;
+                    (socket, vm, events)
+                }
+                (Profile::Fork(path), Some(saved)) => {
+                    let state = crate::saved::decode(&saved.0)
+                        .map_err(|error| anyhow::anyhow!("the state cannot be read: {error}"))?;
+                    let carried =
+                        crate::vm::Differing::of(&held.machine, &state).carried(&held.machine);
+                    let socket = run::Socket::bind(path)?;
+                    let (vm, events) = Vm::carry_notebook(setup, &state, socket.book.try_clone()?)?;
+                    held.machine = carried;
+                    (socket, vm, events)
+                }
+                _ => anyhow::bail!("only a fork can resume jobs from a point"),
+            };
             self.install(held, vm, ended);
             held.jobs = true;
             socket.watch(Arc::downgrade(self), held.run, events);
