@@ -54,6 +54,7 @@ struct Worker {
 pub struct Vsock {
     shared: Arc<Shared>,
     worker: Option<Worker>,
+    restored: bool,
 }
 
 impl Vsock {
@@ -65,12 +66,23 @@ impl Vsock {
                 listened: std::sync::atomic::AtomicBool::new(false),
             }),
             worker: None,
+            restored: false,
         })
     }
 
     pub fn connector(&self) -> Connector {
         Connector {
             shared: self.shared.clone(),
+        }
+    }
+
+    fn activation(&mut self, requested: Activated) -> Activated {
+        // A rewind stages the saved queues, then thaws in place. Streams
+        // outside the guest did not travel back with those queues.
+        if std::mem::take(&mut self.restored) && requested == Activated::AfterPause {
+            Activated::FromState
+        } else {
+            requested
         }
     }
 
@@ -120,9 +132,10 @@ impl Backend for Vsock {
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         self.halt()?;
+        let activated = self.activation(activation.activated);
         {
             let mut connections = lock(&self.shared.connections);
-            if activation.activated != Activated::AfterPause {
+            if activated != Activated::AfterPause {
                 connections.reset();
             }
             connections.ready();
@@ -137,7 +150,7 @@ impl Backend for Vsock {
             event: take(),
             shared: self.shared.clone(),
             stop: stop.clone(),
-            announce: match activation.activated {
+            announce: match activated {
                 Activated::FromState => Announce::TransportReset,
                 Activated::ByDriver | Activated::AfterPause => Announce::Nothing,
             },
@@ -166,11 +179,13 @@ impl Backend for Vsock {
     }
 
     fn restore_more(&mut self, device: &crate::proto::saved::Device) -> anyhow::Result<()> {
+        self.restored = true;
         lock(&self.shared.connections).continue_from(device.next_port);
         Ok(())
     }
 
     fn reset(&mut self) -> Ending {
+        self.restored = false;
         let mut ending = Ending::default();
         if let Some(worker) = self.worker.take() {
             worker.stop.set();
@@ -896,6 +911,20 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    #[test]
+    fn a_staged_vsock_resets_once_on_thaw() {
+        let mut v = Vsock::new().unwrap();
+        assert_eq!(v.activation(Activated::AfterPause), Activated::AfterPause);
+        for _ in 0..2 {
+            v.restore_more(&Default::default()).unwrap();
+            assert_eq!(v.activation(Activated::AfterPause), Activated::FromState);
+            assert_eq!(v.activation(Activated::AfterPause), Activated::AfterPause);
+        }
+        v.restore_more(&Default::default()).unwrap();
+        assert_eq!(v.activation(Activated::FromState), Activated::FromState);
+        assert_eq!(v.activation(Activated::AfterPause), Activated::AfterPause);
     }
 
     fn started() -> Vsock {

@@ -161,6 +161,8 @@ impl Engine for Machine {
                 let (mark, n) = held.mark.as_mut().context("mark gone")?;
                 let full = period != 0 && (*n + 1).is_multiple_of(period);
                 let report = vm.rewind_before(mark, full, ready)?;
+                // Both cached init channels belong to the discarded vsock.
+                held.connections = Default::default();
                 *n += 1;
                 tracing::info!(
                     job = *n,

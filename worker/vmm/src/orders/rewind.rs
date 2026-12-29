@@ -79,6 +79,8 @@ impl Orders {
                 let full =
                     r.full || every.is_some_and(|period| (*n + 1).is_multiple_of(period.get()));
                 let report = vm.rewind_checked(mark, Fault::None, full).map_err(failed)?;
+                // Both cached init channels belong to the discarded vsock.
+                held.connections = Default::default();
                 *n += 1;
                 answer.ram_sha256 = report.digest;
                 answer.released = report.released;
