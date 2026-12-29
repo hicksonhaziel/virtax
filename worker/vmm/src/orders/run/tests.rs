@@ -189,3 +189,16 @@ fn kill_the_controller_while_the_first_job_is_running() {
     assert!(!path.exists());
     println!("host killed at epoch 1, fake machine parked, endpoint removed");
 }
+
+#[test]
+fn the_kernel_setting_never_becomes_an_init_argument() {
+    let mut line = String::from("console=ttyS0 init=/init/root -- --library example");
+    configure_boot(&mut line);
+    let (kernel, init) = line.split_once(" -- ").unwrap();
+    assert!(
+        kernel
+            .split_whitespace()
+            .any(|s| s == "mulligan.commands=3")
+    );
+    assert_eq!(init, "--library example");
+}

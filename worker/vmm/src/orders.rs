@@ -842,7 +842,7 @@ impl Shared {
                 held.machine.nets.is_empty(),
                 "remove network devices before running jobs"
             );
-            command_line.push_str(" mulligan.commands=3");
+            run::configure_boot(command_line);
             let setup = Setup {
                 fittings: &fittings,
                 ..setup

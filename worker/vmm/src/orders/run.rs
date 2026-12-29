@@ -18,6 +18,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+// The worker puts the init arguments after "--". A trailing option
+// would be passed to init instead of the kernel.
+pub(super) fn configure_boot(line: &mut String) {
+    line.insert_str(0, "mulligan.commands=3 ");
+}
+
 pub(super) fn can_pause(jobs: bool, marked: bool) -> Result<(), tonic::Status> {
     if jobs || marked {
         return Err(tonic::Status::failed_precondition("unmark before pausing"));
