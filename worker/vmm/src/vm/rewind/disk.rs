@@ -19,6 +19,23 @@ pub struct Disk {
     socket: UnixStream,
 }
 
+// The worker can recover only one freeze missing from its records.
+// Reject a spent attachment before adding another memory layer.
+pub(super) fn freeze(
+    disk: Option<&Disk>,
+    ordered: &mut bool,
+    memory: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if let Some(disk) = disk {
+        disk.probe()?;
+    }
+    memory()?;
+    if let Some(disk) = disk {
+        disk.mark(ordered)?;
+    }
+    Ok(())
+}
+
 impl Disk {
     pub(crate) fn new(frontend: Frontend, socket: UnixStream) -> Self {
         Self {
@@ -199,7 +216,12 @@ fn socket_check(ordinary: bool) {
     drop(query);
     client.probe().unwrap();
     let mut sent = false;
-    client.mark(&mut sent).unwrap();
+    let mut layers = 1;
+    let mut add_layer = || {
+        layers += 1;
+        Ok(())
+    };
+    freeze(Some(&client), &mut sent, &mut add_layer).unwrap();
     assert!(sent);
     disk.write(0, b"z").unwrap();
     client.rewind().unwrap();
@@ -220,8 +242,11 @@ fn socket_check(ordinary: bool) {
     assert_eq!(&read, b"d");
     assert!(client.probe().is_err());
     sent = false;
-    assert!(client.mark(&mut sent).is_err());
+    let error = freeze(Some(&client), &mut sent, add_layer).unwrap_err();
+    assert_eq!(error.to_string(), "scratch volume is in the wrong state");
     assert!(!sent);
+    assert_eq!(layers, 2, "second mark added a memory layer");
+    println!("second mark refused before disk order, memory layers still {layers}");
     drop(client);
     thread.join().unwrap();
 }

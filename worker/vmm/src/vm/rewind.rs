@@ -282,9 +282,6 @@ impl Vm {
             }
         }
         let module = self.lab_memory()?;
-        if let Some(disk) = &disk {
-            disk.probe()?;
-        }
         let before = module.region(&control, self.size)?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -313,11 +310,11 @@ impl Vm {
                 .map(|m| m.data);
             history.cache = reference::Cache::sparse(&self.maker.guest, self.size, clocks)?;
         }
-        let frozen = control.freeze(&before.region, &top)??;
-        ensure!(frozen.chain.own == top, "wrong writable layer after freeze");
-        if let Some(disk) = &disk {
-            disk.mark(ordered)?;
-        }
+        disk::freeze(disk.as_ref(), ordered, || {
+            let frozen = control.freeze(&before.region, &top)??;
+            ensure!(frozen.chain.own == top, "wrong writable layer after freeze");
+            Ok(())
+        })?;
         publish()?;
         // Exclude capture, hashing and freeze from the first run too.
         // Leave the pause clock available for rollback until thaw succeeds.
