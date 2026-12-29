@@ -259,12 +259,14 @@ fn drive(
             ensure!(event == Some(Kind::Mark), "expected a mark bell");
         }
         engine.boundary(first, period, |fell| {
-            let extra = events.try_iter().count();
-            let signal = match (fell, extra, event) {
-                (true, _, _) => b'F',
-                (false, 0, Some(Kind::Mark)) if first => b'M',
-                (false, 0, Some(Kind::Result)) => b'B',
-                (false, 0, None) => b'T',
+            // Once parked no processor can ring again for this epoch.
+            // Only a single late result can belong to the expired job.
+            let mut pending = events.try_iter().map(|e| e.kind);
+            let signal = match (fell, event, pending.next(), pending.next()) {
+                (true, _, _, _) => b'F',
+                (false, Some(Kind::Mark), None, None) if first => b'M',
+                (false, Some(Kind::Result), None, None) => b'B',
+                (false, None, None | Some(Kind::Result), None) => b'T',
                 _ => anyhow::bail!("invalid or duplicate bell"),
             };
             peer.write_all(&[signal])?;

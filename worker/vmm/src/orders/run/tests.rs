@@ -202,3 +202,62 @@ fn the_kernel_setting_never_becomes_an_init_argument() {
     );
     assert_eq!(init, "--library example");
 }
+
+struct Late(std::sync::mpsc::SyncSender<Event>, usize, bool);
+impl Engine for Late {
+    fn boundary(
+        &mut self,
+        first: bool,
+        _: u64,
+        ready: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()> {
+        if !first {
+            self.1 += 1;
+            if self.1 == 1 {
+                signal(&self.0, Kind::Result);
+            }
+        }
+        ready(false)
+    }
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn abandon(&mut self) {
+        self.2 = true;
+    }
+}
+#[test]
+fn a_bell_right_after_the_deadline_is_a_timeout() {
+    let (_dir, socket) = setup();
+    let (tx, rx) = mpsc::sync_channel(8);
+    let mut host = UnixStream::connect(&socket.path).unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (peer, _) = socket.listener.accept().unwrap();
+    signal(&tx, Kind::Mark);
+    let next = tx.clone();
+    let h = thread::spawn(move || {
+        let mut e = Late(tx, 0, false);
+        let r = serve(peer, &socket.book, &mut e, &rx);
+        (e.2, r.map_err(|e| e.to_string()))
+    });
+    host.write_all(b"RUN3").unwrap();
+    host.write_all(&0u64.to_le_bytes()).unwrap();
+    let mut b = [0; 4];
+    host.read_exact(&mut b).unwrap();
+    let mut e = [0];
+    host.read_exact(&mut e).unwrap();
+    host.write_all(&100u32.to_le_bytes()).unwrap();
+    let got = host.read_exact(&mut e).map(|_| e[0] as char);
+    assert_eq!(got.unwrap(), 'T');
+    host.write_all(&1000u32.to_le_bytes()).unwrap();
+    signal(&next, Kind::Result);
+    host.read_exact(&mut e).unwrap();
+    assert_eq!(e, *b"B");
+    host.write_all(&0u32.to_le_bytes()).unwrap();
+    host.read_exact(&mut e).unwrap();
+    assert_eq!(e, *b"U");
+    let (abandoned, result) = h.join().unwrap();
+    assert!(!abandoned);
+    result.unwrap();
+    println!("late result timed out, next result accepted, unmark complete");
+}
