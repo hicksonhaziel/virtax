@@ -115,7 +115,7 @@ trait Engine {
         &mut self,
         first: bool,
         period: u64,
-        ready: impl FnOnce(bool) -> Result<()>,
+        ready: impl FnOnce(bool, bool) -> Result<()>,
     ) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
     fn abandon(&mut self);
@@ -149,18 +149,18 @@ impl Engine for Machine {
         &mut self,
         first: bool,
         period: u64,
-        ready: impl FnOnce(bool) -> Result<()>,
+        ready: impl FnOnce(bool, bool) -> Result<()>,
     ) -> Result<()> {
         self.with(|held| {
             let vm = held.vm.as_mut().context("machine gone")?;
             if first {
                 ensure!(held.mark.is_none(), "machine already marked");
-                let mark = vm.mark_configured(period != 0, Fault::None, || ready(false))?;
+                let mark = vm.mark_configured(period != 0, Fault::None, || ready(false, false))?;
                 held.mark = Some((mark, 0));
             } else {
                 let (mark, n) = held.mark.as_mut().context("mark gone")?;
                 let full = period != 0 && (*n + 1).is_multiple_of(period);
-                let report = vm.rewind_before(mark, full, ready)?;
+                let report = vm.rewind_job(mark, full, ready)?;
                 // Both cached init channels belong to the discarded vsock.
                 held.connections = Default::default();
                 *n += 1;
@@ -258,7 +258,7 @@ fn drive(
         if first {
             ensure!(event == Some(Kind::Mark), "expected a mark bell");
         }
-        engine.boundary(first, period, |fell| {
+        engine.boundary(first, period, |fell, limited| {
             // Once parked no processor can ring again for this epoch.
             // Only a single late result can belong to the expired job.
             let mut pending = events.try_iter().map(|e| e.kind);
@@ -269,10 +269,11 @@ fn drive(
                 (false, None, None | Some(Kind::Result), None) => b'T',
                 _ => anyhow::bail!("invalid or duplicate bell"),
             };
-            peer.write_all(&[signal])?;
+            peer.write_all(&[if limited { b'S' } else { signal }])?;
             let mut bytes = [0; 4];
             peer.read_exact(&mut bytes)?;
             ms = u32::from_le_bytes(bytes);
+            ensure!(!limited || ms == 0, "stop after scratch exhaustion");
             ensure!(ms <= 3_600_000, "job longer than one hour");
             Ok(())
         })?;

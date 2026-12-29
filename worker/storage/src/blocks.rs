@@ -433,7 +433,7 @@ impl Blocks {
             .transpose()
             .map_err(io)?
             .flatten()
-            .is_some();
+            .map(|(_, pages)| pages);
         let let_gos = self.inner.let_gos(&volume);
         let let_go_since = || self.inner.let_gos(&volume) != let_gos;
         let engine = self.inner.engine.clone();
@@ -635,7 +635,7 @@ fn watch(
 }
 
 struct Serving {
-    scratch: bool,
+    scratch: Option<usize>,
     inner: Arc<Inner>,
     volume: VolumeName,
     block: BlockName,
@@ -658,9 +658,8 @@ impl Serving {
                 volume: self.volume.as_str(),
                 mapped: &self.ending.mapped,
             };
-            let result = if self.scratch {
-                // Limit each attachment to 256 MiB of changed pages.
-                vhost::scratch::Scratch::new(self.disk.clone(), 65536).and_then(|disk| {
+            let result = if let Some(pages) = self.scratch {
+                vhost::scratch::Scratch::new(self.disk.clone(), pages).and_then(|disk| {
                     vhost::serve(stream, Arc::new(disk), id, self.inner.queues, around)
                 })
             } else {

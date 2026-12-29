@@ -453,7 +453,10 @@ impl Vm {
         fault: Fault,
         full: bool,
     ) -> anyhow::Result<Report> {
-        self.restore_mark(mark, fault, full, |_| Ok(()))
+        self.restore_mark(mark, fault, full, |_, limited| {
+            ensure!(!limited, "scratch page limit reached");
+            Ok(())
+        })
     }
 
     /// The host can consume the previous record and publish its successor
@@ -464,6 +467,18 @@ impl Vm {
         full: bool,
         publish: impl FnOnce(bool) -> anyhow::Result<()>,
     ) -> anyhow::Result<Report> {
+        self.restore_mark(mark, Fault::None, full, |fell, limited| {
+            ensure!(!limited, "scratch page limit reached");
+            publish(fell)
+        })
+    }
+
+    pub(crate) fn rewind_job(
+        &mut self,
+        mark: &Mark,
+        full: bool,
+        publish: impl FnOnce(bool, bool) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Report> {
         self.restore_mark(mark, Fault::None, full, publish)
     }
 
@@ -472,7 +487,7 @@ impl Vm {
         mark: &Mark,
         fault: Fault,
         full: bool,
-        publish: impl FnOnce(bool) -> anyhow::Result<()>,
+        publish: impl FnOnce(bool, bool) -> anyhow::Result<()>,
     ) -> anyhow::Result<Report> {
         ensure!(
             self.lab_memory()?.active && mark.owner.ptr_eq(&Arc::downgrade(&self.vm)),
@@ -511,8 +526,12 @@ impl Vm {
             .map(|at| self.maker.guest.read_obj::<u64>(at))
             .transpose()?;
         step("validate");
+        let mut limited = false;
         if let Some(disk) = &mark.disk {
-            disk.rewind()?;
+            if let Err(error) = disk.rewind() {
+                error.downcast::<disk::Full>()?;
+                limited = true;
+            }
             step("disk");
         }
         let pages = self.size / PAGE;
@@ -619,7 +638,7 @@ impl Vm {
         step("check");
         let (retained, limit, calls) = (hot.len(), history.limit, history.calls);
         drop(history);
-        publish(fell)?;
+        publish(fell, limited)?;
         if fault != Fault::Still {
             *lock(&self.still) = None;
         }

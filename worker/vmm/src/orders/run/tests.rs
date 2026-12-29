@@ -6,6 +6,7 @@ use std::thread;
 
 #[derive(Default)]
 struct Fake {
+    limited: Option<mpsc::SyncSender<Event>>,
     kill: Option<std::process::Child>,
     marked: bool,
     parked: bool,
@@ -17,7 +18,7 @@ impl Engine for Fake {
         &mut self,
         first: bool,
         period: u64,
-        ready: impl FnOnce(bool) -> Result<()>,
+        ready: impl FnOnce(bool, bool) -> Result<()>,
     ) -> Result<()> {
         assert_eq!(period, 7);
         assert_eq!(first, !self.marked);
@@ -28,7 +29,11 @@ impl Engine for Fake {
         if !first {
             self.rewinds += 1;
         }
-        ready(false)?;
+        ready(false, !first && self.limited.is_some())?;
+        if first && let Some(tx) = &self.limited {
+            // A bell must originate outside the coordinator thread.
+            thread::scope(|s| s.spawn(|| signal(tx, Kind::Result)).join().unwrap());
+        }
         self.parked = false;
         if let Some(host) = self.kill.as_mut() {
             host.kill()?;
@@ -143,21 +148,38 @@ fn two_bells_do_not_buy_a_second_job() {
 #[test]
 #[ignore = "needs MULLIGAN_HOST, a local command runner"]
 fn kill_the_controller_while_the_first_job_is_running() {
+    controller(false);
+}
+
+#[test]
+#[ignore = "needs MULLIGAN_HOST, a local command runner"]
+fn scratch_exhaustion_stops_the_batch_and_unmarks() {
+    controller(true);
+}
+
+fn controller(full: bool) {
     use std::os::unix::fs::FileExt;
     use std::process::Command;
     let (_dir, socket) = setup();
     let (tx, rx) = mpsc::sync_channel(8);
-    let mut engine = Fake {
-        kill: Some(
-            Command::new(std::env::var_os("MULLIGAN_HOST").unwrap())
-                .arg("run")
-                .arg("--socket")
-                .arg(&socket.path)
-                .args(["--prove", "7", "--", "never-run"])
-                .spawn()
-                .unwrap(),
-        ),
-        ..Fake::default()
+    let host = Command::new(std::env::var_os("MULLIGAN_HOST").unwrap())
+        .arg("run")
+        .arg("--socket")
+        .arg(&socket.path)
+        .args(["--prove", "7", "--", "never-run"])
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut engine = Fake::default();
+    if full {
+        engine.limited = Some(tx.clone());
+    }
+    let controller = if full {
+        Some(host)
+    } else {
+        engine.kill = Some(host);
+        None
     };
     socket.listener.set_nonblocking(false).unwrap();
     let (peer, _) = socket.listener.accept().unwrap();
@@ -177,8 +199,20 @@ fn kill_the_controller_while_the_first_job_is_running() {
         signal(&tx, Kind::Mark);
         tx
     });
-    let err = serve(peer, &socket.book, &mut engine, &rx).unwrap_err();
+    let result = serve(peer, &socket.book, &mut engine, &rx);
     let _tx = guest.join().unwrap();
+    if let Some(host) = controller {
+        result.unwrap();
+        let output = host.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"scratch page limit reached\n");
+        assert!(!engine.parked && !engine.marked && !engine.abandoned);
+        assert_eq!(engine.rewinds, 1);
+        println!("scratch full, no verdict, unmarked, controller exit 2");
+        return;
+    }
+    let err = result.unwrap_err();
     assert!(err.to_string().contains("disconnected"), "{err}");
     assert!(engine.marked && engine.abandoned && engine.parked);
     let mut epoch = [0; 8];
@@ -209,7 +243,7 @@ impl Engine for Late {
         &mut self,
         first: bool,
         _: u64,
-        ready: impl FnOnce(bool) -> Result<()>,
+        ready: impl FnOnce(bool, bool) -> Result<()>,
     ) -> Result<()> {
         if !first {
             self.1 += 1;
@@ -217,7 +251,7 @@ impl Engine for Late {
                 signal(&self.0, Kind::Result);
             }
         }
-        ready(false)
+        ready(false, false)
     }
     fn finish(&mut self) -> Result<()> {
         Ok(())

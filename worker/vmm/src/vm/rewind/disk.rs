@@ -10,6 +10,10 @@ use virtax_storage::vhost::scratch::{MAGIC, MARK, OFFSET, REWIND, STATUS, UNMARK
 
 use super::lock;
 
+#[derive(Debug, thiserror::Error)]
+#[error("scratch page limit reached")]
+pub(super) struct Full;
+
 pub struct Disk {
     frontend: Mutex<Frontend>,
     socket: UnixStream,
@@ -85,15 +89,17 @@ impl Disk {
                     && after[17] == 0,
                 "storage did not confirm scratch order {op}, generation {next}"
             );
+            // Preserve the old generation's error across a successful reset.
+            if before[17] != 0 {
+                return Err(Full.into());
+            }
             Ok(())
         })();
         let a = self.socket.set_read_timeout(read);
         let b = self.socket.set_write_timeout(write);
-        result.and_then(|()| {
-            a?;
-            b?;
-            Ok(())
-        })
+        a?;
+        b?;
+        result
     }
 
     pub(super) fn probe(&self) -> anyhow::Result<()> {
@@ -129,7 +135,7 @@ fn socket_check(ordinary: bool) {
     impl Block for Zero {
         type Error = std::io::Error;
         fn size(&self) -> u64 {
-            4096
+            8192
         }
         fn read(&self, _: u64, buf: &mut [u8]) -> std::io::Result<()> {
             buf.fill(0);
@@ -184,7 +190,7 @@ fn socket_check(ordinary: bool) {
         let (_, payload) = query
             .get_config(0, 60, VhostUserConfigFlags::empty(), &[0; 60])
             .unwrap();
-        assert_eq!(payload[..8], 8u64.to_le_bytes());
+        assert_eq!(payload[..8], 16u64.to_le_bytes());
         drop(query);
         drop(client);
         thread.join().unwrap();
@@ -198,6 +204,15 @@ fn socket_check(ordinary: bool) {
     disk.write(0, b"z").unwrap();
     client.rewind().unwrap();
     assert_eq!(disk.pages(), 0);
+    disk.write(0, b"x").unwrap();
+    assert!(disk.write(4096, b"y").is_err());
+    assert!(disk.needs_rewind());
+    let cause = client
+        .rewind()
+        .expect_err("scratch exhaustion went unreported");
+    assert_eq!(cause.to_string(), "scratch page limit reached");
+    assert_eq!(disk.pages(), 0);
+    assert!(!disk.needs_rewind());
     disk.write(0, b"d").unwrap();
     client.unmark().unwrap();
     let mut read = [0];

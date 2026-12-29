@@ -827,7 +827,7 @@ impl Shared {
         };
         let start = if paused { Vm::start_paused } else { Vm::start };
         #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
-        if let Some(virtax_storage::rewind::Profile::Commands(path)) =
+        if let Some((virtax_storage::rewind::Profile::Commands(path), _)) =
             virtax_storage::rewind::profile(&held.machine.id)?
         {
             anyhow::ensure!(
