@@ -427,6 +427,13 @@ impl Blocks {
         volume: VolumeName,
         block: BlockName,
     ) -> Result<u64, Refused> {
+        let scratch = machine
+            .as_ref()
+            .map(crate::rewind::profile)
+            .transpose()
+            .map_err(io)?
+            .flatten()
+            .is_some();
         let let_gos = self.inner.let_gos(&volume);
         let let_go_since = || self.inner.let_gos(&volume) != let_gos;
         let engine = self.inner.engine.clone();
@@ -506,6 +513,7 @@ impl Blocks {
         });
         let held = disk.held();
         let serving = Serving {
+            scratch,
             inner: self.inner.clone(),
             volume: volume.clone(),
             block,
@@ -627,6 +635,7 @@ fn watch(
 }
 
 struct Serving {
+    scratch: bool,
     inner: Arc<Inner>,
     volume: VolumeName,
     block: BlockName,
@@ -643,18 +652,21 @@ impl Serving {
         if let Some(stream) = self.accept() {
             tracing::info!(volume = %self.volume, pid = %self.pid, "the vmm connected");
             let id = vhost::id(self.block.as_str());
-            match vhost::serve(
-                stream,
-                self.disk.clone(),
-                id,
-                self.inner.queues,
-                vhost::Around {
-                    channel: &self.ending.channel,
-                    watcher: &self.inner.watcher,
-                    volume: self.volume.as_str(),
-                    mapped: &self.ending.mapped,
-                },
-            ) {
+            let around = vhost::Around {
+                channel: &self.ending.channel,
+                watcher: &self.inner.watcher,
+                volume: self.volume.as_str(),
+                mapped: &self.ending.mapped,
+            };
+            let result = if self.scratch {
+                // Limit each attachment to 256 MiB of changed pages.
+                vhost::scratch::Scratch::new(self.disk.clone(), 65536).and_then(|disk| {
+                    vhost::serve(stream, Arc::new(disk), id, self.inner.queues, around)
+                })
+            } else {
+                vhost::serve(stream, self.disk.clone(), id, self.inner.queues, around)
+            };
+            match result {
                 Ok(()) => tracing::info!(volume = %self.volume, "the vmm disconnected"),
                 Err(error) => {
                     tracing::warn!(volume = %self.volume, %error, "the vmm's connection ended")
