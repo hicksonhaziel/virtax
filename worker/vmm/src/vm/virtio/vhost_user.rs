@@ -436,6 +436,10 @@ pub struct Join {
     block: virtax_machine::BlockName,
     cpus: u16,
     queues: u16,
+    // A scratch map belongs to a single session. All copies of the
+    // rejoiner, including ones made before the mark, share this latch.
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    pinned: Arc<std::sync::RwLock<bool>>,
 }
 
 /// A block served with a different count of queues than the machine was
@@ -451,9 +455,22 @@ pub struct OtherQueues {
 }
 
 impl Join {
+    #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+    fn may_open(&self) -> anyhow::Result<std::sync::RwLockReadGuard<'_, bool>> {
+        let pinned = self
+            .pinned
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("scratch session changing"))?;
+        anyhow::ensure!(!*pinned, "lost scratch session on {}", self.volume);
+        Ok(pinned)
+    }
+
     /// Asks the storage server for the volume and opens a new link to it,
     /// served with the queues the block was made with.
     fn open(&self) -> anyhow::Result<(Link, Lease)> {
+        // Exclude a mark until this off-lock attach has finished.
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+        let _opening = self.may_open()?;
         let lease = self.storage.attach(&self.volume, &self.block)?;
         let stream = connect(lease.socket())?;
         let link = Link::open(stream, self.volume.clone(), self.cpus)?;
@@ -670,6 +687,8 @@ impl VhostUserBlock {
                 block,
                 cpus,
                 queues: link.queues,
+                #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+                pinned: Arc::default(),
             },
             link: Some(link),
             region: None,
@@ -707,6 +726,8 @@ impl VhostUserBlock {
                 block,
                 cpus,
                 queues,
+                #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+                pinned: Arc::default(),
             },
             changes: None,
             ready: Ready::default(),
@@ -721,6 +742,10 @@ impl VhostUserBlock {
     /// A lease of a storage server of the build before is numbered 0, and a
     /// detach of the earlier one would let it go: it is not taken.
     fn connect(&mut self) -> anyhow::Result<()> {
+        // A link opened before the mark can already be waiting in ready.
+        // Refuse it before dropping the original lease.
+        #[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+        let _installing = self.join.may_open()?;
         self.started.clear();
         let ready = self
             .ready
@@ -1059,6 +1084,7 @@ impl Backend for VhostUserBlock {
         Ok(crate::vm::rewind::Disk::new(
             link.frontend.clone(),
             link.watched.try_clone()?,
+            self.join.pinned.clone(),
         ))
     }
 
@@ -1839,7 +1865,7 @@ mod tests {
         }
     }
 
-    struct Plenty;
+    pub(super) struct Plenty;
 
     impl virtax_storage::vhost::Room for Plenty {
         fn free(&self) -> std::io::Result<virtax_storage::vhost::Free> {
@@ -2544,3 +2570,7 @@ mod tests {
         serving.join().unwrap();
     }
 }
+
+#[cfg(test)]
+#[cfg(all(target_arch = "x86_64", feature = "rewind"))]
+mod attachment;

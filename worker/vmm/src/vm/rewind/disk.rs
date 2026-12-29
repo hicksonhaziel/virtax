@@ -1,7 +1,7 @@
 //! A scratch order uses the stopped volume's own vhost-user connection.
 //! A read after the write confirms both ordering and the exact transition.
 use std::os::unix::net::UnixStream;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -17,6 +17,7 @@ pub(super) struct Full;
 pub struct Disk {
     frontend: Mutex<Frontend>,
     socket: UnixStream,
+    pinned: Arc<RwLock<bool>>,
 }
 
 // The worker can recover only one freeze missing from its records.
@@ -26,21 +27,29 @@ pub(super) fn freeze(
     ordered: &mut bool,
     memory: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    if let Some(disk) = disk {
-        disk.probe()?;
-    }
+    let Some(disk) = disk else {
+        return memory();
+    };
+    disk.probe()?;
+    // Refuse a concurrent attach before freezing memory. Pin before
+    // sending MARK, even if its reply gets lost. Unmark keeps the map.
+    let mut pinned = disk
+        .pinned
+        .try_write()
+        .map_err(|_| anyhow::anyhow!("scratch session changing"))?;
+    ensure!(!*pinned, "scratch session already pinned");
     memory()?;
-    if let Some(disk) = disk {
-        disk.mark(ordered)?;
-    }
-    Ok(())
+    *pinned = true;
+    drop(pinned);
+    disk.mark(ordered)
 }
 
 impl Disk {
-    pub(crate) fn new(frontend: Frontend, socket: UnixStream) -> Self {
+    pub(crate) fn new(frontend: Frontend, socket: UnixStream, pinned: Arc<RwLock<bool>>) -> Self {
         Self {
             frontend: Mutex::new(frontend),
             socket,
+            pinned,
         }
     }
 
@@ -201,9 +210,10 @@ fn socket_check(ordinary: bool) {
         )
         .unwrap();
     let mut query = frontend.clone();
-    let client = Disk::new(frontend, watched);
+    let client = Disk::new(frontend, watched, Arc::default());
     if ordinary {
         assert!(client.probe().is_err());
+        assert!(!*client.pinned.read().unwrap());
         let (_, payload) = query
             .get_config(0, 60, VhostUserConfigFlags::empty(), &[0; 60])
             .unwrap();
@@ -221,6 +231,10 @@ fn socket_check(ordinary: bool) {
         layers += 1;
         Ok(())
     };
+    let opening = client.pinned.read().unwrap();
+    assert!(freeze(Some(&client), &mut sent, || panic!("froze while opening")).is_err());
+    assert!(!sent);
+    drop(opening);
     freeze(Some(&client), &mut sent, &mut add_layer).unwrap();
     assert!(sent);
     disk.write(0, b"z").unwrap();
@@ -249,4 +263,14 @@ fn socket_check(ordinary: bool) {
     println!("second mark refused before disk order, memory layers still {layers}");
     drop(client);
     thread.join().unwrap();
+}
+
+#[cfg(test)]
+impl Disk {
+    pub(in crate::vm) fn mark_for_test(&self, unmark: bool) {
+        freeze(Some(self), &mut false, || Ok(())).unwrap();
+        if unmark {
+            self.unmark().unwrap();
+        }
+    }
 }
