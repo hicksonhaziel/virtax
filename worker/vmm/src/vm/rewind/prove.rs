@@ -1,10 +1,10 @@
 //! Read live state through KVM and the guest mapping, independently of the
 //! restore routines. A field not explicitly excluded must compare exactly.
 use anyhow::{Context, ensure};
-use kvm_bindings::{Msrs, kvm_msr_entry};
+use kvm_bindings::{Msrs, kvm_msr_entry, kvm_sregs};
 use kvm_ioctls::VcpuFd;
 use vm_memory::{Bytes, GuestAddress};
-use zerocopy::IntoBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 use super::{Mark, Vm, arch, saved};
 
@@ -20,12 +20,36 @@ fn same(label: &str, wanted: &[u8], got: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// KVM on Intel sets the accessed bit of every segment but the LDT's as it
+/// writes them (`__vmx_set_segment`), those a 64-bit guest left null
+/// included, where the processor had it clear. The type of a segment that
+/// cannot be used means nothing to the processor, and this one bit of it is
+/// the only one KVM changes: it is set on both sides, and all else compares.
+fn accessed(mut sregs: kvm_sregs) -> kvm_sregs {
+    for segment in [
+        &mut sregs.cs,
+        &mut sregs.ds,
+        &mut sregs.es,
+        &mut sregs.fs,
+        &mut sregs.gs,
+        &mut sregs.ss,
+        &mut sregs.tr,
+    ] {
+        if segment.unusable != 0 {
+            segment.type_ |= 1;
+        }
+    }
+    sregs
+}
+
 pub(super) fn processor(cpu: &VcpuFd, state: &saved::Processor) -> anyhow::Result<()> {
     same("general registers", &state.regs, cpu.get_regs()?.as_bytes())?;
+    let marked = kvm_sregs::read_from_bytes(&state.sregs)
+        .map_err(|_| anyhow::anyhow!("special registers size differs"))?;
     same(
         "special registers",
-        &state.sregs,
-        cpu.get_sregs()?.as_bytes(),
+        accessed(marked).as_bytes(),
+        accessed(cpu.get_sregs()?).as_bytes(),
     )?;
     same("MP state", &state.mp_state, cpu.get_mp_state()?.as_bytes())?;
     same("XSAVE", &state.xsave, cpu.get_xsave()?.as_bytes())?;
@@ -254,3 +278,6 @@ pub(super) fn devices(vm: &Vm, state: &saved::State) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

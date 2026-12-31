@@ -95,7 +95,7 @@ impl Socket {
         std::thread::spawn(move || {
             let mut machine = Machine { shared, run };
             if let Err(error) = Self::accept(&self.listener, &self.book, &mut machine, &events) {
-                tracing::error!(%error,"the local run ended");
+                tracing::error!(error = format!("{error:#}"), "the local run ended");
             }
         });
         self.path
