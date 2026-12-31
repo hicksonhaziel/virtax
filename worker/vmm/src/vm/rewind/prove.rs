@@ -42,6 +42,51 @@ fn accessed(mut sregs: kvm_sregs) -> kvm_sregs {
     sregs
 }
 
+/// Where the extended parts of a standard XSAVE area lie, as the processor
+/// names them (CPUID leaf 0xd): bit, offset and size.
+fn parts() -> Vec<(u32, usize, usize)> {
+    (2..63)
+        .filter_map(|bit| {
+            let leaf = std::arch::x86_64::__cpuid_count(0xd, bit);
+            // Bit 0 of ecx marks a supervisor part, which this area never holds.
+            (leaf.eax != 0 && leaf.ecx & 1 == 0).then_some((
+                bit,
+                leaf.ebx as usize,
+                leaf.eax as usize,
+            ))
+        })
+        .collect()
+}
+
+/// The header of an XSAVE area (`XSTATE_BV`) says which parts are in use. For
+/// a part that holds its initial value the processor may say either, and an
+/// EPYC 9V45 says it otherwise after the same bytes are written back. The bit
+/// is cleared only of a part whose every byte is initial, so that all bytes
+/// of the area still compare.
+fn in_use(mut area: Vec<u8>, parts: &[(u32, usize, usize)]) -> anyhow::Result<Vec<u8>> {
+    const HEADER: std::ops::Range<usize> = 512..520;
+    ensure!(area.len() >= 576, "XSAVE area is short");
+    let zero = |from: usize, size: usize| {
+        area.get(from..from + size)
+            .is_some_and(|part| part.iter().all(|byte| *byte == 0))
+    };
+    let mut used = u64::from_le_bytes(area[HEADER].try_into()?);
+    // FCW starts as 0x37f and MXCSR as 0x1f80. All else starts as zero.
+    if area[..2] == [0x7f, 0x03] && zero(2, 22) && zero(32, 128) {
+        used &= !1;
+    }
+    if area[24..28] == [0x80, 0x1f, 0, 0] && zero(160, 256) {
+        used &= !2;
+    }
+    for (bit, offset, size) in parts {
+        if zero(*offset, *size) {
+            used &= !(1 << bit);
+        }
+    }
+    area[HEADER].copy_from_slice(&used.to_le_bytes());
+    Ok(area)
+}
+
 pub(super) fn processor(cpu: &VcpuFd, state: &saved::Processor) -> anyhow::Result<()> {
     same("general registers", &state.regs, cpu.get_regs()?.as_bytes())?;
     let marked = kvm_sregs::read_from_bytes(&state.sregs)
@@ -52,7 +97,12 @@ pub(super) fn processor(cpu: &VcpuFd, state: &saved::Processor) -> anyhow::Resul
         accessed(cpu.get_sregs()?).as_bytes(),
     )?;
     same("MP state", &state.mp_state, cpu.get_mp_state()?.as_bytes())?;
-    same("XSAVE", &state.xsave, cpu.get_xsave()?.as_bytes())?;
+    let parts = parts();
+    same(
+        "XSAVE",
+        &in_use(state.xsave.clone(), &parts)?,
+        &in_use(cpu.get_xsave()?.as_bytes().to_vec(), &parts)?,
+    )?;
     same("XCRs", &state.xcrs, cpu.get_xcrs()?.as_bytes())?;
     same(
         "debug registers",

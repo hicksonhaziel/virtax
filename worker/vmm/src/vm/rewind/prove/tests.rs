@@ -4,7 +4,7 @@ use kvm_bindings::{
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 use zerocopy::{FromBytes, IntoBytes};
 
-use super::{accessed, arch, processor};
+use super::{accessed, arch, in_use, processor};
 use crate::vm::rewind::Fault;
 
 #[test]
@@ -39,6 +39,45 @@ fn only_the_accessed_bit_of_an_unusable_segment_may_differ() {
         "a usable segment compares whole"
     );
     assert!(!with(|s| s.ldt.unusable = 1));
+}
+
+#[test]
+fn only_the_use_bit_of_an_initial_xsave_part_may_differ() {
+    const YMM: (u32, usize, usize) = (2, 576, 256);
+    let area = |used: u8, change: &[(usize, u8)]| {
+        let mut area = vec![0; 4096];
+        (area[0], area[1]) = (0x7f, 0x03);
+        (area[24], area[25]) = (0x80, 0x1f);
+        area[512] = used;
+        for (at, byte) in change {
+            area[*at] = *byte;
+        }
+        in_use(area, &[YMM]).expect("a whole area")
+    };
+    let initial = area(0, &[]);
+    for used in 1..8 {
+        assert_eq!(area(used, &[]), initial, "parts {used:#b} are initial");
+    }
+    // A byte of x87, MXCSR, an XMM or a YMM register keeps its own bit.
+    for (at, bit) in [
+        (0, 1),
+        (32, 1),
+        (24, 2),
+        (160, 2),
+        (415, 2),
+        (576, 4),
+        (831, 4),
+    ] {
+        let set = area(7, &[(at, 1)]);
+        assert_eq!(set[512], bit, "byte {at}");
+        assert_ne!(set, area(7 & !bit, &[(at, 1)]), "byte {at}: the bit counts");
+        assert_ne!(set, area(7, &[(at, 2)]), "byte {at}: the value counts");
+    }
+    // What no part names compares as it is.
+    assert_ne!(area(0, &[(28, 1)]), initial);
+    assert_ne!(area(0, &[(900, 1)]), initial);
+    assert_ne!(area(8, &[]), initial, "an unknown part");
+    assert!(in_use(vec![0; 575], &[]).is_err());
 }
 
 // A 64-bit guest that leaves its data segments null, as Linux does, and
@@ -145,6 +184,11 @@ fn a_processor_with_null_segments_reads_back_as_marked() {
         assert!(format!("{moved:#}").contains("general registers"));
         arch::rewind::processor(&cpu, &marked, Fault::None).expect("restored");
         let after = cpu.get_sregs().expect("special registers");
+        println!(
+            "xsave parts in use marked={:#x} read={:#x}",
+            marked.xsave[512],
+            cpu.get_xsave().expect("the XSAVE area").as_bytes()[512]
+        );
         println!(
             "null ds type marked={} read={} raw_equal={}",
             before.ds.type_,
