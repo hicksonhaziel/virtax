@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **This is a fork of [virtax](https://github.com/boxd-sh/virtax), not an official release.** It lets a running machine be marked and taken back in place, for [Mulligan](https://github.com/hicksonhaziel/Mulligan).
+>
+> **[What we changed, file by file, and why](MULLIGAN.md)** · [The diff](https://github.com/hicksonhaziel/virtax/compare/144ec78e8...mulligan) · [Film](https://youtu.be/r5kTlPPUKUo)
+>
+> Everything below is virtax's own README.
+
 ![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
 ![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
 
